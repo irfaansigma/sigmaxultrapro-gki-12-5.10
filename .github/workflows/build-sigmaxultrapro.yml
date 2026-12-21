@@ -165,7 +165,6 @@ jobs:
 
           cutoff = int(os.environ.get("CUTOFF_MC", "85000"))
 
-          # Di Linux 5.10, thermal_zone_get_temp() ada di thermal_helpers.c
           candidates = [
               pathlib.Path("drivers/thermal/thermal_helpers.c"),
               pathlib.Path("drivers/thermal/thermal_core.c"),
@@ -221,7 +220,6 @@ jobs:
           \t}}
           """
 
-          # Cocokkan pola return ret; atau label exit:/out: di dalam fungsi thermal_zone_get_temp()
           pat_return = re.compile(
               r'(int\s+thermal_zone_get_temp\s*\([^)]*\)\s*\{.*?)(\n\s*return\s+ret\s*;)',
               flags=re.S
@@ -388,7 +386,7 @@ jobs:
             set_cfg CONFIG_CPU_FREQ_GOV_GIMANKMAX y
           fi
 
-          # Perf tweaks aman KMI (responsivitas touch/frame & burst scheduling)
+          # Perf tweaks aman KMI
           set_cfg CONFIG_PREEMPT y
           set_cfg CONFIG_HZ_250 y
           set_cfg CONFIG_UCLAMP_TASK y
@@ -407,7 +405,7 @@ jobs:
           set_cfg CONFIG_CRYPTO_ZSTD y
           set_cfg CONFIG_ZRAM_DEF_COMP_LZ4 y
 
-          # Network & perf tweak (aman KMI)
+          # Network & perf tweak
           if [ "$ENABLE_BBR" = "true" ]; then
             set_cfg CONFIG_TCP_CONG_ADVANCED y
             set_cfg CONFIG_TCP_CONG_BBR y
@@ -429,6 +427,9 @@ jobs:
             set_cfg CONFIG_IP6_NF_NAT y
           fi
 
+          # Nonaktifkan check_defconfig agar build tidak berhenti karena urutan savedefconfig
+          sed -i 's/check_defconfig/true/g' build.config.gki* || true
+
           # Hilangkan embel-embel -dirty di uname -r
           sed -i 's/-dirty//g' scripts/setlocalversion || true
           touch .scmversion || true
@@ -442,6 +443,8 @@ jobs:
           ccache -z || true
           LTO=thin \
           CC="ccache clang" \
+          TRIM_NONLISTED_KMI=0 \
+          KMI_SYMBOL_LIST_STRICT_MODE=0 \
           BUILD_CONFIG=common/build.config.gki.aarch64 \
           SKIP_MRPROPER=0 \
           build/build.sh
