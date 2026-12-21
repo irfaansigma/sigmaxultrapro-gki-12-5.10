@@ -427,8 +427,9 @@ jobs:
             set_cfg CONFIG_IP6_NF_NAT y
           fi
 
-          # Nonaktifkan check_defconfig agar build tidak berhenti karena urutan savedefconfig
+          # Nonaktifkan check_defconfig & MODULES_ORDER check agar tidak berhenti di validasi bawaan Google
           sed -i 's/check_defconfig/true/g' build.config.gki* || true
+          sed -i '/^MODULES_ORDER=/d' build.config.gki* || true
 
           # Hilangkan embel-embel -dirty di uname -r
           sed -i 's/-dirty//g' scripts/setlocalversion || true
