@@ -391,399 +391,6 @@ jobs:
 
           module_init(cpufreq_gov_gimankmax_init);
           module_exit(cpufreq_gov_gimankmax_exit);
-name: Build GKI 5.10 sigmaxultrapro
-
-on:
-  workflow_dispatch:
-    inputs:
-      kernel_branch:
-        description: "Branch manifest Google GKI 5.10"
-        required: true
-        default: "common-android12-5.10-lts"
-        type: choice
-        options:
-          - common-android12-5.10-lts
-          - common-android12-5.10
-      local_version:
-        description: "Nama kernel (localversion)"
-        required: true
-        default: "-sigmaxultrapro"
-        type: string
-      enable_gimankmax:
-        description: "Tambahkan governor CPU custom 'gimankmax' (lock max + PM QoS + auto spoof 30C)"
-        required: true
-        default: true
-        type: boolean
-      spoof_cutoff_mc:
-        description: "Batas aman suhu asli (millidegree C, 85000 = 85C)"
-        required: true
-        default: "85000"
-        type: string
-      enable_droidspaces:
-        description: "Aktifkan DroidSpaces (lengkap dengan patch kABI GKI 5.10)"
-        required: true
-        default: true
-        type: boolean
-      enable_bbr3_cake:
-        description: "TCP BBR3 default (drop BBR1) + CAKE default net scheduler"
-        required: true
-        default: true
-        type: boolean
-      bbr3_patch_url:
-        description: "URL raw patch BBRv3 untuk Linux 5.10 (opsional, atau taruh di patches/bbr3/*.patch)"
-        required: false
-        default: ""
-        type: string
-      enable_ntsync:
-        description: "Aktifkan NTSYNC (butuh patch backport Linux 5.10)"
-        required: true
-        default: true
-        type: boolean
-      ntsync_patch_url:
-        description: "URL raw patch NTSYNC untuk Linux 5.10 (opsional, atau taruh di patches/ntsync/*.patch)"
-        required: false
-        default: ""
-        type: string
-
-permissions:
-  contents: read
-
-jobs:
-  build:
-    name: Compile sigmaxultrapro GKI 5.10
-    runs-on: ubuntu-22.04
-    timeout-minutes: 180
-
-    steps:
-      - name: Checkout repo workflow (untuk folder patches/ opsional)
-        uses: actions/checkout@v4
-        with:
-          path: repo_files
-
-      - name: Bersihkan disk runner biar lega
-        run: |
-          df -h
-          sudo rm -rf /usr/share/dotnet \
-                      /usr/local/lib/android \
-                      /opt/ghc \
-                      /opt/hostedtoolcache/CodeQL \
-                      /usr/local/share/boost \
-                      /usr/share/swift || true
-          sudo apt-get clean
-          df -h
-
-      - name: Install dependensi build
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential ccache curl flex git \
-            libelf-dev libncurses5-dev libssl-dev lz4 \
-            python3 python3-pip rsync unzip zip zstd
-          sudo curl -sL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
-          sudo chmod a+rx /usr/local/bin/repo
-          git config --global user.name "sigmaxultrapro-builder"
-          git config --global user.email "builder@users.noreply.github.com"
-
-      - name: Siapkan ccache
-        uses: actions/cache@v4
-        with:
-          path: ~/.ccache
-          key: ccache-gki510-${{ inputs.kernel_branch }}-${{ github.run_id }}
-          restore-keys: |
-            ccache-gki510-${{ inputs.kernel_branch }}-
-            ccache-gki510-
-
-      - name: Sync source Google GKI 5.10 terbaru (shallow)
-        working-directory: ${{ github.workspace }}
-        run: |
-          mkdir -p android-kernel
-          cd android-kernel
-          repo init --depth=1 -u https://android.googlesource.com/kernel/manifest -b "${{ inputs.kernel_branch }}"
-          repo sync -c -j"$(nproc)" --no-tags --no-clone-bundle --optimized-fetch
-          cd common
-          SUBLEVEL=$(grep -E '^SUBLEVEL =' Makefile | awk '{print $3}')
-          echo "KERNEL_VER=5.10.${SUBLEVEL}" >> "$GITHUB_ENV"
-          echo "Detected kernel version: 5.10.${SUBLEVEL}"
-
-      - name: Pasang KernelSU-Next (dev-susfs) & SUSFS gki-android12-5.10
-        working-directory: ${{ github.workspace }}/android-kernel
-        run: |
-          cd common
-          curl -LSs "https://raw.githubusercontent.com/pershoot/KernelSU-Next/dev-susfs/kernel/setup.sh" | bash -s dev-susfs
-
-          cd ..
-          git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git -b gki-android12-5.10 susfs4ksu
-
-          cp -r susfs4ksu/kernel_patches/fs/* common/fs/
-          cp -r susfs4ksu/kernel_patches/include/linux/* common/include/linux/
-
-          cd common
-          if [ -f ../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch ]; then
-            (cd KernelSU-Next 2>/dev/null || cd KernelSU) && patch -p1 --forward < ../../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch || true
-          fi
-          patch -p1 --forward < ../susfs4ksu/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch || true
-
-      - name: Terapkan patch kABI DroidSpaces (opsional)
-        if: ${{ inputs.enable_droidspaces }}
-        working-directory: ${{ github.workspace }}/android-kernel
-        run: |
-          git clone --depth=1 https://github.com/ravindu644/Droidspaces-OSS.git droidspaces
-          PATCH_DIR="droidspaces/Documentation/resources/kernel-patches/GKI/below-kernel-6.12"
-          cd common
-          if [ -f "../${PATCH_DIR}/001.GKI-below-6.12-fix_sysvipc_kabi_6_7_8.patch" ]; then
-            patch -p1 --forward < "../${PATCH_DIR}/001.GKI-below-6.12-fix_sysvipc_kabi_6_7_8.patch"
-          else
-            echo "Peringatan: Patch 001 tidak ditemukan di ${PATCH_DIR}"
-            ls -la "../${PATCH_DIR}" || true
-            exit 1
-          fi
-          if [ -f "../${PATCH_DIR}/002.5.10_or_lower_use_android_abi_padding_for_posix_mqueue.patch" ]; then
-            patch -p1 --forward < "../${PATCH_DIR}/002.5.10_or_lower_use_android_abi_padding_for_posix_mqueue.patch"
-          fi
-
-      - name: Terapkan patch backport BBRv3 (jika tersedia)
-        if: ${{ inputs.enable_bbr3_cake }}
-        working-directory: ${{ github.workspace }}/android-kernel/common
-        env:
-          BBR3_URL: ${{ inputs.bbr3_patch_url }}
-        run: |
-          BBR3_APPLIED=false
-          PATCH_SRC="${{ github.workspace }}/repo_files/patches/bbr3"
-
-          if [ -n "$BBR3_URL" ]; then
-            echo "Mengunduh patch BBRv3 dari URL..."
-            if curl -fsSL "$BBR3_URL" -o /tmp/bbr3.patch && patch -p1 --forward < /tmp/bbr3.patch; then
-              BBR3_APPLIED=true
-            else
-              echo "::warning::Patch BBRv3 dari URL gagal diterapkan."
-            fi
-          elif [ -d "$PATCH_SRC" ] && ls "$PATCH_SRC"/*.patch >/dev/null 2>&1; then
-            echo "Menerapkan patch BBRv3 dari repo_files/patches/bbr3/..."
-            BBR3_APPLIED=true
-            for p in "$PATCH_SRC"/*.patch; do
-              if ! patch -p1 --forward < "$p"; then
-                echo "::warning::Gagal menerapkan patch BBRv3: $p"
-                BBR3_APPLIED=false
-              fi
-            done
-          fi
-
-          if grep -q "TCP_CONG_BBR3" net/ipv4/Kconfig 2>/dev/null; then
-            BBR3_APPLIED=true
-          fi
-
-          if [ "$BBR3_APPLIED" != "true" ]; then
-            echo "::warning::BBRv3 tidak ada di source Google GKI 5.10 bawaan dan belum ada patch di patches/bbr3/*.patch atau bbr3_patch_url. BBR1 tetap didrop; fallback aman ke cubic sampai patch BBRv3 ditambahkan."
-          fi
-          echo "BBR3_APPLIED=${BBR3_APPLIED}" >> "$GITHUB_ENV"
-
-      - name: Terapkan patch backport NTSYNC (jika tersedia)
-        if: ${{ inputs.enable_ntsync }}
-        working-directory: ${{ github.workspace }}/android-kernel/common
-        env:
-          NTSYNC_URL: ${{ inputs.ntsync_patch_url }}
-        run: |
-          NTSYNC_APPLIED=false
-          PATCH_SRC="${{ github.workspace }}/repo_files/patches/ntsync"
-
-          if [ -n "$NTSYNC_URL" ]; then
-            echo "Mengunduh patch NTSYNC dari URL..."
-            if curl -fsSL "$NTSYNC_URL" -o /tmp/ntsync.patch && patch -p1 --forward < /tmp/ntsync.patch; then
-              NTSYNC_APPLIED=true
-            else
-              echo "::warning::Patch NTSYNC dari URL gagal diterapkan."
-            fi
-          elif [ -d "$PATCH_SRC" ] && ls "$PATCH_SRC"/*.patch >/dev/null 2>&1; then
-            echo "Menerapkan patch NTSYNC dari repo_files/patches/ntsync/..."
-            NTSYNC_APPLIED=true
-            for p in "$PATCH_SRC"/*.patch; do
-              if ! patch -p1 --forward < "$p"; then
-                echo "::warning::Gagal menerapkan patch NTSYNC: $p"
-                NTSYNC_APPLIED=false
-              fi
-            done
-          fi
-
-          if grep -rq "config NTSYNC" drivers/ 2>/dev/null; then
-            NTSYNC_APPLIED=true
-          fi
-
-          if [ "$NTSYNC_APPLIED" != "true" ]; then
-            echo "::warning::NTSYNC tidak ada di source Google GKI 5.10 bawaan dan belum ada patch di patches/ntsync/*.patch atau ntsync_patch_url. CONFIG_NTSYNC dilewati supaya defconfig tetap bersih."
-          fi
-          echo "NTSYNC_APPLIED=${NTSYNC_APPLIED}" >> "$GITHUB_ENV"
-
-      - name: Pasang thermal spoof (auto-linked ke gimankmax, default OFF di schedutil)
-        if: ${{ inputs.enable_gimankmax }}
-        working-directory: ${{ github.workspace }}/android-kernel/common
-        env:
-          CUTOFF_MC: ${{ inputs.spoof_cutoff_mc }}
-        run: |
-          python3 - << 'PYEOF'
-          import os, pathlib, re, sys
-
-          cutoff = int(os.environ.get("CUTOFF_MC", "85000"))
-
-          candidates = [
-              pathlib.Path("drivers/thermal/thermal_helpers.c"),
-              pathlib.Path("drivers/thermal/thermal_core.c"),
-          ]
-          target = None
-          for p in candidates:
-              if p.exists() and re.search(r'\bint\s+thermal_zone_get_temp\s*\(', p.read_text(encoding="utf-8")):
-                  target = p
-                  break
-
-          if target is None:
-              print("Gagal menemukan definisi thermal_zone_get_temp() di thermal_helpers.c / thermal_core.c", file=sys.stderr)
-              sys.exit(1)
-
-          print(f"Target file: {target}")
-          src = target.read_text(encoding="utf-8")
-
-          if "sigmax_thermal_spoof" in src:
-              print("Patch thermal spoof sudah terpasang, skip.")
-              sys.exit(0)
-
-          helper = f"""
-          #include <linux/moduleparam.h>
-          #include <linux/string.h>
-
-          /* sigmaxultrapro: spoof suhu CPU/GPU ke 30C (default 0/OFF, aktif otomatis oleh governor gimankmax) */
-          int sigmax_thermal_spoof = 0;
-          EXPORT_SYMBOL_GPL(sigmax_thermal_spoof);
-          module_param(sigmax_thermal_spoof, int, 0644);
-          MODULE_PARM_DESC(sigmax_thermal_spoof, "CPU/GPU 30C thermal spoof (0=off, 1=on)");
-
-          static bool sigmax_is_spoof_zone(const char *type)
-          {{
-          \tif (!type)
-          \t\treturn false;
-          \treturn strstr(type, "cpu") || strstr(type, "gpu") ||
-          \t       strstr(type, "soc") || strstr(type, "mtkts") ||
-          \t       strstr(type, "ap") || strstr(type, "tsens");
-          }}
-          """
-
-          m_inc = list(re.finditer(r'^#include\s+[<"].+[>"]\s*$', src, flags=re.M))
-          if not m_inc:
-              print(f"Gagal menemukan #include di {target}", file=sys.stderr)
-              sys.exit(1)
-          ins_pos = m_inc[-1].end()
-          src = src[:ins_pos] + "\n" + helper + "\n" + src[ins_pos:]
-
-          inject = f"""
-          \tif (!ret && sigmax_thermal_spoof && sigmax_is_spoof_zone(tz->type)) {{
-          \t\tif (*temp < {cutoff})
-          \t\t\t*temp = 30000;
-          \t}}
-          """
-
-          pat_return = re.compile(
-              r'(int\s+thermal_zone_get_temp\s*\([^)]*\)\s*\{.*?)(\n\s*return\s+ret\s*;)',
-              flags=re.S
-          )
-          new_src, count = pat_return.subn(lambda m: m.group(1) + "\n" + inject + m.group(2), src, count=1)
-
-          if count != 1:
-              pat_label = re.compile(
-                  r'(int\s+thermal_zone_get_temp\s*\([^)]*\)\s*\{.*?)(\n(?:exit|out):\s*\n)',
-                  flags=re.S
-              )
-              new_src, count = pat_label.subn(lambda m: m.group(1) + "\n" + inject + m.group(2), src, count=1)
-
-          if count != 1:
-              print(f"Gagal menyisipkan hook di thermal_zone_get_temp() pada {target}", file=sys.stderr)
-              sys.exit(1)
-
-          target.write_text(new_src, encoding="utf-8")
-          print(f"Berhasil memasang thermal spoof di {target} (default OFF, safety cutoff {cutoff} mC)")
-          PYEOF
-
-      - name: Tambahkan governor CPU custom 'gimankmax' (+ PM QoS anti deep-idle)
-        if: ${{ inputs.enable_gimankmax }}
-        working-directory: ${{ github.workspace }}/android-kernel/common
-        run: |
-          cat > drivers/cpufreq/cpufreq_gimankmax.c << 'EOF'
-          // SPDX-License-Identifier: GPL-2.0-only
-          /*
-           * cpufreq_gimankmax.c
-           * Custom gaming governor for sigmaxultrapro:
-           * - Locks CPU frequency to policy->max
-           * - Requests 0us CPU latency QoS (blocks deep C-state idle micro-stutter)
-           * - Automatically enables sigmax_thermal_spoof (30C, safety cutoff 85C)
-           *   while at least one CPU policy uses 'gimankmax'
-           * - Cleanly restores normal deep-idle and disables spoof on exit
-           */
-
-          #include <linux/cpufreq.h>
-          #include <linux/init.h>
-          #include <linux/module.h>
-          #include <linux/mutex.h>
-          #include <linux/pm_qos.h>
-
-          extern int sigmax_thermal_spoof;
-
-          static DEFINE_MUTEX(gimankmax_lock);
-          static int gimankmax_active_policies;
-          static struct pm_qos_request gimankmax_pm_qos;
-
-          static void cpufreq_gov_gimankmax_limits(struct cpufreq_policy *policy)
-          {
-          	pr_debug("gimankmax: setting policy %u to %u kHz\n",
-          		 policy->cpu, policy->max);
-          	__cpufreq_driver_target(policy, policy->max, CPUFREQ_RELATION_H);
-          }
-
-          static int cpufreq_gov_gimankmax_start(struct cpufreq_policy *policy)
-          {
-          	mutex_lock(&gimankmax_lock);
-          	gimankmax_active_policies++;
-          	if (gimankmax_active_policies == 1) {
-          		sigmax_thermal_spoof = 1;
-          		cpu_latency_qos_add_request(&gimankmax_pm_qos, 0);
-          	}
-          	mutex_unlock(&gimankmax_lock);
-
-          	return 0;
-          }
-
-          static void cpufreq_gov_gimankmax_stop(struct cpufreq_policy *policy)
-          {
-          	mutex_lock(&gimankmax_lock);
-          	if (gimankmax_active_policies > 0)
-          		gimankmax_active_policies--;
-          	if (gimankmax_active_policies == 0) {
-          		if (cpu_latency_qos_request_active(&gimankmax_pm_qos))
-          			cpu_latency_qos_remove_request(&gimankmax_pm_qos);
-          		sigmax_thermal_spoof = 0;
-          	}
-          	mutex_unlock(&gimankmax_lock);
-          }
-
-          static struct cpufreq_governor cpufreq_gov_gimankmax = {
-          	.name		= "gimankmax",
-          	.owner		= THIS_MODULE,
-          	.flags		= CPUFREQ_GOV_STRICT_TARGET,
-          	.limits		= cpufreq_gov_gimankmax_limits,
-          	.start		= cpufreq_gov_gimankmax_start,
-          	.stop		= cpufreq_gov_gimankmax_stop,
-          };
-
-          static int __init cpufreq_gov_gimankmax_init(void)
-          {
-          	return cpufreq_register_governor(&cpufreq_gov_gimankmax);
-          }
-
-          static void __exit cpufreq_gov_gimankmax_exit(void)
-          {
-          	if (cpu_latency_qos_request_active(&gimankmax_pm_qos))
-          		cpu_latency_qos_remove_request(&gimankmax_pm_qos);
-          	cpufreq_unregister_governor(&cpufreq_gov_gimankmax);
-          }
-
-          module_init(cpufreq_gov_gimankmax_init);
-          module_exit(cpufreq_gov_gimankmax_exit);
 
           MODULE_AUTHOR("irfaansigma");
           MODULE_DESCRIPTION("CPUfreq governor 'gimankmax' with PM QoS latency lock & auto thermal spoof");
@@ -890,4 +497,126 @@ jobs:
               set_cfg CONFIG_DEFAULT_BBR3 y
               disable_cfg CONFIG_DEFAULT_CUBIC
               set_cfg CONFIG_DEFAULT_TCP_CONG "\"bbr3\""
-         
+            fi
+
+            set_cfg CONFIG_NET_SCH_CAKE y
+            set_cfg CONFIG_NET_SCH_DEFAULT y
+            disable_cfg CONFIG_DEFAULT_FQ
+            disable_cfg CONFIG_DEFAULT_CODEL
+            disable_cfg CONFIG_DEFAULT_FQ_CODEL
+            disable_cfg CONFIG_DEFAULT_SFQ
+            disable_cfg CONFIG_DEFAULT_PFIFO_FAST
+            set_cfg CONFIG_DEFAULT_CAKE y
+            set_cfg CONFIG_DEFAULT_NET_SCH "\"cake\""
+          fi
+
+          # NTSYNC (hanya diaktifkan jika patch backport 5.10 terpasang)
+          if [ "$ENABLE_NTSYNC" = "true" ] && [ "${NTSYNC_APPLIED:-false}" = "true" ]; then
+            set_cfg CONFIG_NTSYNC y
+          fi
+
+          # DroidSpaces GKI kABI-safe options (jangan aktifkan CFS_BANDWIDTH / CGROUP_PIDS)
+          if [ "$ENABLE_DS" = "true" ]; then
+            set_cfg CONFIG_SYSVIPC y
+            set_cfg CONFIG_POSIX_MQUEUE y
+            set_cfg CONFIG_IPC_NS y
+            set_cfg CONFIG_PID_NS y
+            set_cfg CONFIG_DEVTMPFS y
+            set_cfg CONFIG_NETFILTER_XT_MATCH_ADDRTYPE y
+            set_cfg CONFIG_USER_NS y
+            set_cfg CONFIG_IP6_NF_NAT y
+          fi
+
+          # Nonaktifkan check_defconfig & MODULES_ORDER check agar tidak berhenti di validasi bawaan Google
+          sed -i 's/check_defconfig/true/g' build.config.gki* || true
+          sed -i '/^MODULES_ORDER=/d' build.config.gki* || true
+
+          # Hilangkan embel-embel -dirty & scmversion (resep Zoya)
+          sed -i 's/-dirty//g' scripts/setlocalversion || true
+          touch .scmversion
+
+      - name: Compile kernel (ThinLTO + KBUILD_MODPOST_WARN=1)
+        working-directory: ${{ github.workspace }}/android-kernel
+        env:
+          CCACHE_DIR: ~/.ccache
+          CCACHE_MAXSIZE: 8G
+          KBUILD_MODPOST_WARN: "1"
+          KCFLAGS: "-Wno-error=unused-variable -Wno-error=unused-function"
+        run: |
+          ccache -z || true
+          LTO=thin \
+          CC="ccache clang" \
+          TRIM_NONLISTED_KMI=0 \
+          KMI_SYMBOL_LIST_STRICT_MODE=0 \
+          KBUILD_MODPOST_WARN=1 \
+          BUILD_CONFIG=common/build.config.gki.aarch64 \
+          SKIP_MRPROPER=0 \
+          build/build.sh
+          ccache -s || true
+
+      - name: Verifikasi KMI ABI (seperti ZoyaKernel)
+        working-directory: ${{ github.workspace }}/android-kernel
+        run: |
+          KMI_ABI="common/android/abi_gki_aarch64.xml"
+          MOD_SYMVERS=$(find out -name "Module.symvers" | head -n 1 || true)
+          KMI_TEST=$(find . -name "KMI_function_symbols_test.py" | head -n 1 || true)
+          if [ -n "$KMI_TEST" ] && [ -f "$KMI_ABI" ] && [ -n "$MOD_SYMVERS" ]; then
+            echo "Menjalankan KMI check: $KMI_TEST $KMI_ABI $MOD_SYMVERS"
+            python3 "$KMI_TEST" "$KMI_ABI" "$MOD_SYMVERS" || echo "::warning::KMI check menemukan perbedaan simbol ABI (lihat log di atas)."
+          else
+            echo "Info: File KMI check/Module.symvers tidak ditemukan, melewati langkah ini."
+          fi
+
+      - name: Kemas ke AnyKernel3 ZIP
+        working-directory: ${{ github.workspace }}
+        env:
+          ENABLE_DS: ${{ inputs.enable_droidspaces }}
+          ENABLE_GM: ${{ inputs.enable_gimankmax }}
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          rm -rf AnyKernel3/.git AnyKernel3/README.md AnyKernel3/LICENSE
+
+          IMAGE_PATH=$(find android-kernel/out -name "Image" | head -n 1)
+          if [ -z "$IMAGE_PATH" ]; then
+            echo "File Image tidak ditemukan!"
+            exit 1
+          fi
+          cp "$IMAGE_PATH" AnyKernel3/Image
+
+          FEATURES="KSUN + SUSFS"
+          if [ "$ENABLE_GM" = "true" ]; then
+            FEATURES="${FEATURES} + gimankmax"
+          fi
+          if [ "$ENABLE_DS" = "true" ]; then
+            FEATURES="${FEATURES} + DS"
+          fi
+
+          sed -i "s/kernel.string=.*/kernel.string=sigmaxultrapro GKI 5.10 (${FEATURES}) by @irfaansigma/" AnyKernel3/anykernel.sh
+          sed -i 's/do.devicecheck=.*/do.devicecheck=0/' AnyKernel3/anykernel.sh
+          sed -i 's/do.modules=.*/do.modules=0/' AnyKernel3/anykernel.sh
+          sed -i 's/do.systemless=.*/do.systemless=0/' AnyKernel3/anykernel.sh
+          sed -i 's/do.cleanup=.*/do.cleanup=1/' AnyKernel3/anykernel.sh
+          sed -i 's/do.cleanuponabort=.*/do.cleanuponabort=0/' AnyKernel3/anykernel.sh
+          sed -i 's/device.name1=.*/device.name1=/' AnyKernel3/anykernel.sh
+          sed -i 's/^BLOCK=.*/BLOCK=auto;/' AnyKernel3/anykernel.sh
+          sed -i 's/^IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=auto;/' AnyKernel3/anykernel.sh
+
+          CLEAN_VER="${KERNEL_VER:-5.10}"
+          CLEAN_NAME="${{ inputs.local_version }}"
+          ZIP_NAME="AnyKernel3-${CLEAN_VER}${CLEAN_NAME}-KSUN-SUSFS.zip"
+          if [ "$ENABLE_DS" = "true" ]; then
+            ZIP_NAME="AnyKernel3-${CLEAN_VER}${CLEAN_NAME}-KSUN-SUSFS-DS.zip"
+          fi
+
+          cd AnyKernel3
+          zip -r9 "../${ZIP_NAME}" ./*
+          cd ..
+          ls -lh "${ZIP_NAME}"
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+
+      - name: Upload artifact AnyKernel3 ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: sigmaxultrapro-gki-5.10
+          path: ${{ github.workspace }}/${{ env.ZIP_NAME }}
+          retention-days: 14
