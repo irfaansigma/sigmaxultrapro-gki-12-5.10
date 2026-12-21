@@ -439,6 +439,7 @@ jobs:
         env:
           CCACHE_DIR: ~/.ccache
           CCACHE_MAXSIZE: 8G
+          KCFLAGS: "-Wno-error=unused-variable -Wno-error=unused-function"
         run: |
           ccache -z || true
           LTO=thin \
