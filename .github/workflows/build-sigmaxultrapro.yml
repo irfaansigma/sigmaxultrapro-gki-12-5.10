@@ -164,14 +164,33 @@ jobs:
           import os, pathlib, re, sys
 
           cutoff = int(os.environ.get("CUTOFF_MC", "85000"))
-          path = pathlib.Path("drivers/thermal/thermal_core.c")
-          src = path.read_text(encoding="utf-8")
+
+          # Di Linux 5.10, thermal_zone_get_temp() ada di thermal_helpers.c
+          candidates = [
+              pathlib.Path("drivers/thermal/thermal_helpers.c"),
+              pathlib.Path("drivers/thermal/thermal_core.c"),
+          ]
+          target = None
+          for p in candidates:
+              if p.exists() and re.search(r'\bint\s+thermal_zone_get_temp\s*\(', p.read_text(encoding="utf-8")):
+                  target = p
+                  break
+
+          if target is None:
+              print("Gagal menemukan definisi thermal_zone_get_temp() di thermal_helpers.c / thermal_core.c", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Target file: {target}")
+          src = target.read_text(encoding="utf-8")
 
           if "sigmax_thermal_spoof" in src:
               print("Patch thermal spoof sudah terpasang, skip.")
               sys.exit(0)
 
           helper = f"""
+          #include <linux/moduleparam.h>
+          #include <linux/string.h>
+
           /* sigmaxultrapro: spoof suhu CPU/GPU ke 30C (default 0/OFF, aktif otomatis oleh governor gimankmax) */
           int sigmax_thermal_spoof = 0;
           EXPORT_SYMBOL_GPL(sigmax_thermal_spoof);
@@ -190,7 +209,7 @@ jobs:
 
           m_inc = list(re.finditer(r'^#include\s+[<"].+[>"]\s*$', src, flags=re.M))
           if not m_inc:
-              print("Gagal menemukan #include di thermal_core.c", file=sys.stderr)
+              print(f"Gagal menemukan #include di {target}", file=sys.stderr)
               sys.exit(1)
           ins_pos = m_inc[-1].end()
           src = src[:ins_pos] + "\n" + helper + "\n" + src[ins_pos:]
@@ -201,23 +220,27 @@ jobs:
           \t\t\t*temp = 30000;
           \t}}
           """
-          pat = re.compile(
+
+          # Cocokkan pola return ret; atau label exit:/out: di dalam fungsi thermal_zone_get_temp()
+          pat_return = re.compile(
               r'(int\s+thermal_zone_get_temp\s*\([^)]*\)\s*\{.*?)(\n\s*return\s+ret\s*;)',
               flags=re.S
           )
-          new_src, count = pat.subn(lambda m: m.group(1) + "\n" + inject + m.group(2), src, count=1)
+          new_src, count = pat_return.subn(lambda m: m.group(1) + "\n" + inject + m.group(2), src, count=1)
+
           if count != 1:
-              pat2 = re.compile(
-                  r'(int\s+thermal_zone_get_temp\s*\([^)]*\)\s*\{.*?)(exit:\s*\n)',
+              pat_label = re.compile(
+                  r'(int\s+thermal_zone_get_temp\s*\([^)]*\)\s*\{.*?)(\n(?:exit|out):\s*\n)',
                   flags=re.S
               )
-              new_src, count = pat2.subn(lambda m: m.group(1) + inject + "\n" + m.group(2), src, count=1)
+              new_src, count = pat_label.subn(lambda m: m.group(1) + "\n" + inject + m.group(2), src, count=1)
+
           if count != 1:
-              print("Gagal menyisipkan hook di thermal_zone_get_temp()", file=sys.stderr)
+              print(f"Gagal menyisipkan hook di thermal_zone_get_temp() pada {target}", file=sys.stderr)
               sys.exit(1)
 
-          path.write_text(new_src, encoding="utf-8")
-          print(f"Berhasil memasang thermal spoof (default OFF, safety cutoff {cutoff} mC)")
+          target.write_text(new_src, encoding="utf-8")
+          print(f"Berhasil memasang thermal spoof di {target} (default OFF, safety cutoff {cutoff} mC)")
           PYEOF
 
       - name: Tambahkan governor CPU custom 'gimankmax' (+ PM QoS anti deep-idle)
