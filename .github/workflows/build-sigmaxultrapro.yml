@@ -508,6 +508,25 @@ jobs:
           sed -i 's/-dirty//g' scripts/setlocalversion || true
           touch .scmversion
 
+      - name: Pasang weak no-op stubs untuk driver yang dimatikan
+        working-directory: ${{ github.workspace }}/ksrc
+        run: |
+          cat > drivers/char/sigmax_disabled_stubs.c << 'EOF'
+          // SPDX-License-Identifier: GPL-2.0
+          /* Weak no-op stubs for disabled upstream custom drivers referenced by mem.c / drivers/Kana */
+          int __attribute__((weak)) raco_register_rc_override(void *a, void *b) { return 0; }
+          void __attribute__((weak)) raco_unregister_rc_override(void *a) {}
+          void __attribute__((weak)) gov_enforcer_set_enabled(int on) {}
+          void __attribute__((weak)) tenebrion_set_enabled(int on) {}
+          void __attribute__((weak)) inaho_set_enabled(int on) {}
+          void __attribute__((weak)) zoya_zram_set_enabled(int on) {}
+          int __attribute__((weak)) zoya_cpuset_enabled;
+          int __attribute__((weak)) ksu_zoya_add_prop(const char *k, const char *v) { return 0; }
+          EOF
+          if ! grep -q "sigmax_disabled_stubs.o" drivers/char/Makefile; then
+            echo 'obj-y += sigmax_disabled_stubs.o' >> drivers/char/Makefile
+          fi
+
       - name: Compile kernel (ThinLTO + KBUILD_MODPOST_WARN=1)
         working-directory: ${{ github.workspace }}/ksrc
         env:
