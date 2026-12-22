@@ -96,7 +96,7 @@ jobs:
       - name: Clone base kernel GKI 5.10 (shallow)
         working-directory: ${{ github.workspace }}
         run: |
-          git clone --depth=1 https://github.com/LoggingNewMemory/ZoyaKernel-android12-5.10.git -b "${{ inputs.src_branch }}" ksrc
+          git clone --depth=50 https://github.com/LoggingNewMemory/ZoyaKernel-android12-5.10.git -b "${{ inputs.src_branch }}" ksrc
           cd ksrc
           KERNEL_VER=$(make kernelversion)
           echo "KERNEL_VER=${KERNEL_VER}" >> "$GITHUB_ENV"
@@ -107,8 +107,13 @@ jobs:
         working-directory: ${{ github.workspace }}/ksrc
         run: |
           git remote add upstream https://android.googlesource.com/kernel/common || git remote set-url upstream https://android.googlesource.com/kernel/common
-          git fetch --depth=50 upstream android12-5.10-lts
-          if git merge --no-edit -X ours upstream/android12-5.10-lts; then
+          git fetch --depth=200 upstream android12-5.10-lts
+          ALLOW_UNREL=""
+          if ! git merge-base HEAD upstream/android12-5.10-lts >/dev/null 2>&1; then
+            echo "::warning::Tidak ditemukan common ancestor pada shallow history, memakai --allow-unrelated-histories."
+            ALLOW_UNREL="--allow-unrelated-histories"
+          fi
+          if git merge --no-edit ${ALLOW_UNREL} -X ours upstream/android12-5.10-lts; then
             KERNEL_VER=$(make kernelversion)
             echo "KERNEL_VER=${KERNEL_VER}" >> "$GITHUB_ENV"
             echo "Merged upstream LTS successfully! New kernel version: ${KERNEL_VER}"
