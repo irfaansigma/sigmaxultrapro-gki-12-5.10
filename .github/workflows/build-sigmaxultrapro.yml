@@ -479,6 +479,10 @@ jobs:
             set_cfg CONFIG_CPU_FREQ_GOV_GIMANKMAX y
           fi
 
+          # ThinLTO eksplisit (selain LTO=thin pada build/build.sh)
+          disable_cfg CONFIG_LTO_CLANG_FULL
+          set_cfg CONFIG_LTO_CLANG_THIN y
+
           # Timer & scheduler (samakan dengan Zoya/SuiKernel: 300 Hz)
           set_cfg CONFIG_PREEMPT y
           disable_cfg CONFIG_HZ_250
@@ -494,8 +498,4 @@ jobs:
 
           # ZRAM tweak (LZ4 default cepat & ringan CPU + dukungan ZSTD)
           set_cfg CONFIG_ZRAM y
-          set_cfg CONFIG_CRYPTO_LZ4 y
-          set_cfg CONFIG_CRYPTO_ZSTD y
-          set_cfg CONFIG_ZRAM_DEF_COMP_LZ4 y
-
-          # Network: BBR3 default (BBR1 droppe
+          set_
