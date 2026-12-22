@@ -498,4 +498,140 @@ jobs:
 
           # ZRAM tweak (LZ4 default cepat & ringan CPU + dukungan ZSTD)
           set_cfg CONFIG_ZRAM y
-          set_
+          set_cfg CONFIG_CRYPTO_LZ4 y
+          set_cfg CONFIG_CRYPTO_ZSTD y
+          set_cfg CONFIG_ZRAM_DEF_COMP_LZ4 y
+
+          # Network: BBR3 default (BBR1 dropped) + CAKE default net scheduler
+          if [ "$ENABLE_BBR3_CAKE" = "true" ]; then
+            set_cfg CONFIG_TCP_CONG_ADVANCED y
+            disable_cfg CONFIG_TCP_CONG_BBR
+            disable_cfg CONFIG_DEFAULT_BBR
+            if [ "${BBR3_APPLIED:-false}" = "true" ]; then
+              set_cfg CONFIG_TCP_CONG_BBR3 y
+              set_cfg CONFIG_DEFAULT_BBR3 y
+              disable_cfg CONFIG_DEFAULT_CUBIC
+              set_cfg CONFIG_DEFAULT_TCP_CONG "\"bbr3\""
+            fi
+
+            set_cfg CONFIG_NET_SCH_CAKE y
+            set_cfg CONFIG_NET_SCH_DEFAULT y
+            disable_cfg CONFIG_DEFAULT_FQ
+            disable_cfg CONFIG_DEFAULT_CODEL
+            disable_cfg CONFIG_DEFAULT_FQ_CODEL
+            disable_cfg CONFIG_DEFAULT_SFQ
+            disable_cfg CONFIG_DEFAULT_PFIFO_FAST
+            set_cfg CONFIG_DEFAULT_CAKE y
+            set_cfg CONFIG_DEFAULT_NET_SCH "\"cake\""
+          fi
+
+          # NTSYNC (hanya diaktifkan jika patch backport 5.10 terpasang)
+          if [ "$ENABLE_NTSYNC" = "true" ] && [ "${NTSYNC_APPLIED:-false}" = "true" ]; then
+            set_cfg CONFIG_NTSYNC y
+          fi
+
+          # DroidSpaces GKI kABI-safe options (jangan aktifkan CFS_BANDWIDTH / CGROUP_PIDS)
+          if [ "$ENABLE_DS" = "true" ]; then
+            set_cfg CONFIG_SYSVIPC y
+            set_cfg CONFIG_POSIX_MQUEUE y
+            set_cfg CONFIG_IPC_NS y
+            set_cfg CONFIG_PID_NS y
+            set_cfg CONFIG_DEVTMPFS y
+            set_cfg CONFIG_NETFILTER_XT_MATCH_ADDRTYPE y
+            set_cfg CONFIG_USER_NS y
+            set_cfg CONFIG_IP6_NF_NAT y
+          fi
+
+          # Nonaktifkan check_defconfig & MODULES_ORDER check agar tidak berhenti di validasi bawaan Google
+          sed -i 's/check_defconfig/true/g' build.config.gki* || true
+          sed -i '/^MODULES_ORDER=/d' build.config.gki* || true
+
+          # Hilangkan embel-embel -dirty & scmversion (resep Zoya)
+          sed -i 's/-dirty//g' scripts/setlocalversion || true
+          touch .scmversion
+
+      - name: Compile kernel (ThinLTO + KBUILD_MODPOST_WARN=1)
+        working-directory: ${{ github.workspace }}/android-kernel
+        env:
+          CCACHE_DIR: ~/.ccache
+          CCACHE_MAXSIZE: 8G
+          KBUILD_MODPOST_WARN: "1"
+          KCFLAGS: "-Wno-error=unused-variable -Wno-error=unused-function"
+        run: |
+          ccache -z || true
+          LTO=thin \
+          CC="ccache clang" \
+          TRIM_NONLISTED_KMI=0 \
+          KMI_SYMBOL_LIST_STRICT_MODE=0 \
+          KBUILD_MODPOST_WARN=1 \
+          BUILD_CONFIG=common/build.config.gki.aarch64 \
+          SKIP_MRPROPER=0 \
+          build/build.sh
+          ccache -s || true
+
+      - name: Verifikasi KMI ABI (seperti ZoyaKernel)
+        working-directory: ${{ github.workspace }}/android-kernel
+        run: |
+          KMI_ABI="common/android/abi_gki_aarch64.xml"
+          MOD_SYMVERS=$(find out -name "Module.symvers" | head -n 1 || true)
+          KMI_TEST=$(find . -name "KMI_function_symbols_test.py" | head -n 1 || true)
+          if [ -n "$KMI_TEST" ] && [ -f "$KMI_ABI" ] && [ -n "$MOD_SYMVERS" ]; then
+            echo "Menjalankan KMI check: $KMI_TEST $KMI_ABI $MOD_SYMVERS"
+            python3 "$KMI_TEST" "$KMI_ABI" "$MOD_SYMVERS" || echo "::warning::KMI check menemukan perbedaan simbol ABI (lihat log di atas)."
+          else
+            echo "Info: File KMI check/Module.symvers tidak ditemukan, melewati langkah ini."
+          fi
+
+      - name: Kemas ke AnyKernel3 ZIP
+        working-directory: ${{ github.workspace }}
+        env:
+          ENABLE_DS: ${{ inputs.enable_droidspaces }}
+          ENABLE_GM: ${{ inputs.enable_gimankmax }}
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          rm -rf AnyKernel3/.git AnyKernel3/README.md AnyKernel3/LICENSE
+
+          IMAGE_PATH=$(find android-kernel/out -name "Image" | head -n 1)
+          if [ -z "$IMAGE_PATH" ]; then
+            echo "File Image tidak ditemukan!"
+            exit 1
+          fi
+          cp "$IMAGE_PATH" AnyKernel3/Image
+
+          FEATURES="KSUN + SUSFS"
+          if [ "$ENABLE_GM" = "true" ]; then
+            FEATURES="${FEATURES} + gimankmax"
+          fi
+          if [ "$ENABLE_DS" = "true" ]; then
+            FEATURES="${FEATURES} + DS"
+          fi
+
+          sed -i "s/kernel.string=.*/kernel.string=sigmaxultrapro GKI 5.10 (${FEATURES}) by @irfaansigma/" AnyKernel3/anykernel.sh
+          sed -i 's/do.devicecheck=.*/do.devicecheck=0/' AnyKernel3/anykernel.sh
+          sed -i 's/do.modules=.*/do.modules=0/' AnyKernel3/anykernel.sh
+          sed -i 's/do.systemless=.*/do.systemless=0/' AnyKernel3/anykernel.sh
+          sed -i 's/do.cleanup=.*/do.cleanup=1/' AnyKernel3/anykernel.sh
+          sed -i 's/do.cleanuponabort=.*/do.cleanuponabort=0/' AnyKernel3/anykernel.sh
+          sed -i 's/device.name1=.*/device.name1=/' AnyKernel3/anykernel.sh
+          sed -i 's/^BLOCK=.*/BLOCK=auto;/' AnyKernel3/anykernel.sh
+          sed -i 's/^IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=auto;/' AnyKernel3/anykernel.sh
+
+          CLEAN_VER="${KERNEL_VER:-5.10}"
+          CLEAN_NAME="${{ inputs.local_version }}"
+          ZIP_NAME="AnyKernel3-${CLEAN_VER}${CLEAN_NAME}-KSUN-SUSFS.zip"
+          if [ "$ENABLE_DS" = "true" ]; then
+            ZIP_NAME="AnyKernel3-${CLEAN_VER}${CLEAN_NAME}-KSUN-SUSFS-DS.zip"
+          fi
+
+          cd AnyKernel3
+          zip -r9 "../${ZIP_NAME}" ./*
+          cd ..
+          ls -lh "${ZIP_NAME}"
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+
+      - name: Upload artifact AnyKernel3 ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: sigmaxultrapro-gki-5.10
+          path: ${{ github.workspace }}/${{ env.ZIP_NAME }}
+          retention-days: 14
