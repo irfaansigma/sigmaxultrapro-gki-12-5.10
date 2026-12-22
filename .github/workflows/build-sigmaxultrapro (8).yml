@@ -547,6 +547,9 @@ jobs:
           int __attribute__((weak)) ksu_zoya_add_prop(const char *k, const char *v) { return 0; }
           int __attribute__((weak)) anya_thermal_enabled;
           void __attribute__((weak)) anya_thermal_set_enabled(int on) {}
+          void __attribute__((weak)) zoya_set_swappiness(int val) {}
+          int __attribute__((weak)) zoya_boot_enabled;
+          void __attribute__((weak)) kana_touch_boost_set_mode(int mode) {}
           EOF
           if ! grep -q "sigmax_disabled_stubs.o" drivers/char/Makefile; then
             echo 'obj-y += sigmax_disabled_stubs.o' >> drivers/char/Makefile
