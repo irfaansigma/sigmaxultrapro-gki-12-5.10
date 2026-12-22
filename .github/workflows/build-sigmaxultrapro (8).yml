@@ -114,6 +114,8 @@ jobs:
             ALLOW_UNREL="--allow-unrelated-histories"
           fi
           if git merge --no-edit ${ALLOW_UNREL} -X ours upstream/android12-5.10-lts; then
+            # Pulihkan scripts/extract-cert.c dari pre-merge agar tidak ada #if terpotong akibat merge
+            git checkout ORIG_HEAD -- scripts/extract-cert.c || true
             KERNEL_VER=$(make kernelversion)
             echo "KERNEL_VER=${KERNEL_VER}" >> "$GITHUB_ENV"
             echo "Merged upstream LTS successfully! New kernel version: ${KERNEL_VER}"
