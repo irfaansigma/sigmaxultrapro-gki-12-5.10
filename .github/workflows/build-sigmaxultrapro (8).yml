@@ -344,7 +344,9 @@ jobs:
 
           static int __init cpufreq_gov_gimankmax_init(void)
           {
-          	return cpufreq_register_governor(&cpufreq_gov_gimankmax);
+          	int ret = cpufreq_register_governor(&cpufreq_gov_gimankmax);
+          	pr_info("gimankmax: cpufreq_register_governor ret=%d\n", ret);
+          	return ret;
           }
 
           static void __exit cpufreq_gov_gimankmax_exit(void)
@@ -354,7 +356,7 @@ jobs:
           	cpufreq_unregister_governor(&cpufreq_gov_gimankmax);
           }
 
-          module_init(cpufreq_gov_gimankmax_init);
+          fs_initcall(cpufreq_gov_gimankmax_init);
           module_exit(cpufreq_gov_gimankmax_exit);
 
           MODULE_AUTHOR("irfaansigma");
@@ -375,7 +377,7 @@ jobs:
           fi
 
           if ! grep -q "cpufreq_gimankmax.o" drivers/cpufreq/Makefile; then
-            echo 'obj-$(CONFIG_CPU_FREQ_GOV_GIMANKMAX) += cpufreq_gimankmax.o' >> drivers/cpufreq/Makefile
+            printf '\nobj-$(CONFIG_CPU_FREQ_GOV_GIMANKMAX) += cpufreq_gimankmax.o\n' >> drivers/cpufreq/Makefile
           fi
 
       - name: Atur defconfig (sigmaxultrapro + KSUN/SUSFS + gimankmax + BBR3/CAKE + I/O none/bfq)
@@ -432,6 +434,8 @@ jobs:
           disable_cfg CONFIG_KANAGAWA_PERMISSIVE
           disable_cfg CONFIG_KUREIJI_OLLIE_AFFINITY
           disable_cfg CONFIG_KANA_KSU_CORE
+          disable_cfg CONFIG_KANA_TOUCH_BOOST
+          disable_cfg CONFIG_KANA_DEV_IDENTIFICATION
 
           # UNAME_OVERRIDE (GMS / Play Store / Alfamart)
           if [ "$KEEP_UNAME_OVERRIDE" = "true" ]; then
@@ -558,15 +562,28 @@ jobs:
           ccache -z || true
           BUILD_FLAGS="-j$(nproc --all) ARCH=arm64 LLVM=1 LLVM_IAS=1 O=out CROSS_COMPILE=${CROSS_COMPILE_PREFIX} CC=clang KBUILD_MODPOST_WARN=1"
           make $BUILD_FLAGS gki_defconfig
+          # Sapu bersih semua config Kana/Yamada/Kanagawa/Anya yang masih aktif di out/.config
+          for sym in $(grep -oE "^CONFIG_(KANA|YAMADA|KANAGAWA|ANYA|MELFISSA|ZOYA)[A-Z0-9_]*" out/.config | sort -u); do
+            echo "Menonaktifkan sisa driver upstream: ${sym}"
+            ./scripts/config --file out/.config -d "${sym#CONFIG_}"
+          done
           if [ "${{ inputs.enable_gimankmax }}" = "true" ]; then
             ./scripts/config --file out/.config -e CPU_FREQ_GOV_GIMANKMAX
-            make $BUILD_FLAGS olddefconfig
+          fi
+          make $BUILD_FLAGS olddefconfig
+          if [ "${{ inputs.enable_gimankmax }}" = "true" ]; then
             grep -E "^CONFIG_CPU_FREQ_GOV_GIMANKMAX=y" out/.config || { echo "::error::CONFIG_CPU_FREQ_GOV_GIMANKMAX gagal aktif di out/.config!"; exit 1; }
           fi
+          echo "=== Cek sisa config Kana/Yamada/Kanagawa/Anya aktif ==="
+          grep -E "^CONFIG_(KANA|YAMADA|KANAGAWA|ANYA|MELFISSA|ZOYA)" out/.config || echo "BERSIH (0 aktif)"
           echo "=== Verifikasi config akhir (out/.config) ==="
           grep -E "^CONFIG_(CPU_FREQ_GOV_GIMANKMAX|LOCALVERSION|HZ_300|LTO_CLANG_THIN|IOSCHED_BFQ|DEFAULT_TCP_CONG|DEFAULT_NET_SCH|NTSYNC|UNAME_OVERRIDE|ANYA_MELFISSA_THERMAL|KSU)" out/.config || true
           grep -E "^# CONFIG_(ANYA_MELFISSA_THERMAL|TCP_CONG_BBR|MQ_IOSCHED_DEADLINE|MQ_IOSCHED_KYBER|LOCALVERSION_AUTO) is not set" out/.config || true
           make $BUILD_FLAGS Image modules
+          if [ "${{ inputs.enable_gimankmax }}" = "true" ]; then
+            grep -q "cpufreq_gov_gimankmax" out/System.map || { echo "::error::cpufreq_gov_gimankmax TIDAK ter-link ke vmlinux (cek drivers/cpufreq/Makefile)!"; exit 1; }
+            echo "OK: cpufreq_gov_gimankmax terverifikasi masuk ke vmlinux (out/System.map)."
+          fi
           ccache -s || true
 
       - name: Verifikasi KMI ABI
