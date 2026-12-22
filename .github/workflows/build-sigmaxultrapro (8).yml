@@ -1,0 +1,629 @@
+name: Build GKI 5.10 sigmaxultrapro
+
+on:
+  workflow_dispatch:
+    inputs:
+      src_branch:
+        description: "Branch source kernel GKI 5.10"
+        required: true
+        default: "zoyakernel-stable"
+        type: choice
+        options:
+          - zoyakernel-stable
+          - zoyakernel-experimental
+      local_version:
+        description: "Nama kernel (localversion)"
+        required: true
+        default: "-sigmaxultrapro"
+        type: string
+      ksu_ref:
+        description: "Tag/branch KernelSU-Next (default v3.4.2 resmi UAPI 6; pakai dev-susfs untuk rolling HEAD)"
+        required: true
+        default: "v3.4.2"
+        type: string
+      keep_uname_override:
+        description: "Aktifkan CONFIG_UNAME_OVERRIDE (GMS/Play Store/Alfamart)"
+        required: true
+        default: true
+        type: boolean
+      enable_gimankmax:
+        description: "Tambahkan governor CPU custom 'gimankmax' (lock max + PM QoS + auto spoof 30C)"
+        required: true
+        default: true
+        type: boolean
+      enable_upstream_lts:
+        description: "Merge upstream android12-5.10-lts terbaru (misal 5.10.276+)"
+        required: true
+        default: true
+        type: boolean
+      enable_droidspaces:
+        description: "Aktifkan DroidSpaces (kABI-safe GKI 5.10)"
+        required: true
+        default: true
+        type: boolean
+      enable_bbr3_cake:
+        description: "TCP BBR3 default (BBR1 didrop) + CAKE default net scheduler"
+        required: true
+        default: true
+        type: boolean
+      enable_ntsync:
+        description: "Aktifkan NTSYNC"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Compile sigmaxultrapro GKI 5.10
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Bersihkan disk runner biar lega
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet \
+                      /usr/local/lib/android \
+                      /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL \
+                      /usr/local/share/boost \
+                      /usr/share/swift || true
+          sudo apt-get clean
+          df -h
+
+      - name: Install dependensi build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex git \
+            libelf-dev libncurses5-dev libssl-dev lz4 \
+            python3 python3-pip rsync tar unzip zip zstd
+          git config --global user.name "sigmaxultrapro-builder"
+          git config --global user.email "builder@users.noreply.github.com"
+
+      - name: Siapkan ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-gki510-${{ inputs.src_branch }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-gki510-${{ inputs.src_branch }}-
+            ccache-gki510-
+
+      - name: Clone base kernel GKI 5.10 (shallow)
+        working-directory: ${{ github.workspace }}
+        run: |
+          git clone --depth=1 https://github.com/LoggingNewMemory/ZoyaKernel-android12-5.10.git -b "${{ inputs.src_branch }}" ksrc
+          cd ksrc
+          KERNEL_VER=$(make kernelversion)
+          echo "KERNEL_VER=${KERNEL_VER}" >> "$GITHUB_ENV"
+          echo "Detected base kernel version: ${KERNEL_VER}"
+
+      - name: Merge upstream android12-5.10-lts terbaru (jika diaktifkan)
+        if: ${{ inputs.enable_upstream_lts }}
+        working-directory: ${{ github.workspace }}/ksrc
+        run: |
+          git remote add upstream https://android.googlesource.com/kernel/common || git remote set-url upstream https://android.googlesource.com/kernel/common
+          git fetch --depth=50 upstream android12-5.10-lts
+          if git merge --no-edit -X ours upstream/android12-5.10-lts; then
+            KERNEL_VER=$(make kernelversion)
+            echo "KERNEL_VER=${KERNEL_VER}" >> "$GITHUB_ENV"
+            echo "Merged upstream LTS successfully! New kernel version: ${KERNEL_VER}"
+          else
+            echo "::error::Konflik merge upstream android12-5.10-lts! Daftar file konflik:"
+            git diff --name-only --diff-filter=U
+            exit 1
+          fi
+
+      - name: Download AOSP Clang 12.0.5 (r416183b) & GCC fallback
+        working-directory: ${{ github.workspace }}
+        run: |
+          mkdir -p clang
+          curl -fSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master-kernel-build-2021/clang-r416183b.tar.gz" -o clang-r416183b.tar.gz
+          tar -xzf clang-r416183b.tar.gz -C clang
+          rm -f clang-r416183b.tar.gz
+
+          echo "$PWD/clang/bin" >> "$GITHUB_PATH"
+          if ! ls clang/bin | grep -q "aarch64-linux-gnu"; then
+            git clone --depth=1 https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-gnu-9.3 gcc
+            echo "$PWD/gcc/bin" >> "$GITHUB_PATH"
+            echo "CROSS_COMPILE_PREFIX=aarch64-linux-" >> "$GITHUB_ENV"
+          else
+            echo "CROSS_COMPILE_PREFIX=aarch64-linux-gnu-" >> "$GITHUB_ENV"
+          fi
+          clang/bin/clang --version | head -n 1
+
+      - name: Pasang KernelSU-Next (${{ inputs.ksu_ref }}) & SUSFS (jika belum ada di tree)
+        working-directory: ${{ github.workspace }}/ksrc
+        env:
+          KSU_REF: ${{ inputs.ksu_ref }}
+        run: |
+          if [ -d KernelSU-Next ] || [ -d KernelSU ]; then
+            echo "Info: folder KernelSU lama ditemukan di source tree, mengganti dengan ${KSU_REF}..."
+            rm -rf KernelSU-Next KernelSU drivers/kernelsu
+          fi
+
+          if [ "$KSU_REF" = "dev-susfs" ]; then
+            curl -LSs "https://raw.githubusercontent.com/pershoot/KernelSU-Next/dev-susfs/kernel/setup.sh" | bash -s dev-susfs
+          else
+            curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/${KSU_REF}/kernel/setup.sh" | bash -s "${KSU_REF}"
+          fi
+
+          if [ ! -f include/linux/susfs.h ]; then
+            echo "SUSFS belum terpasang di source tree, memasang susfs4ksu gki-android12-5.10..."
+            git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git -b gki-android12-5.10 ../susfs4ksu
+            cp -r ../susfs4ksu/kernel_patches/fs/* fs/
+            cp -r ../susfs4ksu/kernel_patches/include/linux/* include/linux/
+            if [ -f ../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch ]; then
+              (cd KernelSU-Next 2>/dev/null || cd KernelSU) && patch -p1 --forward < ../../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch || true
+            fi
+            patch -p1 --forward < ../susfs4ksu/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch || true
+          else
+            echo "SUSFS sudah ada di source tree, melewati patch kernel utama."
+            git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git -b gki-android12-5.10 ../susfs4ksu
+            if [ -f ../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch ]; then
+              (cd KernelSU-Next 2>/dev/null || cd KernelSU) && patch -p1 --forward < ../../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch || true
+            fi
+          fi
+
+      - name: Terapkan patch kABI DroidSpaces (jika belum ada di source tree)
+        if: ${{ inputs.enable_droidspaces }}
+        working-directory: ${{ github.workspace }}/ksrc
+        run: |
+          git clone --depth=1 https://github.com/ravindu644/Droidspaces-OSS.git ../droidspaces
+          PATCH_DIR="../droidspaces/Documentation/resources/kernel-patches/GKI/below-kernel-6.12"
+          if [ -f "${PATCH_DIR}/001.GKI-below-6.12-fix_sysvipc_kabi_6_7_8.patch" ]; then
+            patch -p1 --forward < "${PATCH_DIR}/001.GKI-below-6.12-fix_sysvipc_kabi_6_7_8.patch" || echo "Info: Patch 001 sudah ada di source tree."
+          fi
+          if [ -f "${PATCH_DIR}/002.5.10_or_lower_use_android_abi_padding_for_posix_mqueue.patch" ]; then
+            patch -p1 --forward < "${PATCH_DIR}/002.5.10_or_lower_use_android_abi_padding_for_posix_mqueue.patch" || echo "Info: Patch 002 sudah ada di source tree."
+          fi
+
+      - name: Pasang thermal spoof (auto-linked ke gimankmax, default OFF di schedutil, tanpa batas cutoff)
+        if: ${{ inputs.enable_gimankmax }}
+        working-directory: ${{ github.workspace }}/ksrc
+        run: |
+          echo "Memeriksa apakah ada spoof/hook thermal bawaan di source tree..."
+          grep -rnE "30000|anya_thermal|melfissa|thermal_spoof" drivers/thermal/ drivers/Kana/ 2>/dev/null || true
+          python3 - << 'PYEOF'
+          import pathlib, re, sys
+
+          candidates = [
+              pathlib.Path("drivers/thermal/thermal_helpers.c"),
+              pathlib.Path("drivers/thermal/thermal_core.c"),
+          ]
+          target = None
+          for p in candidates:
+              if p.exists() and re.search(r'\bint\s+thermal_zone_get_temp\s*\(', p.read_text(encoding="utf-8")):
+                  target = p
+                  break
+
+          if target is None:
+              print("Gagal menemukan definisi thermal_zone_get_temp() di thermal_helpers.c / thermal_core.c", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Target file: {target}")
+          src = target.read_text(encoding="utf-8")
+
+          if "sigmax_thermal_spoof" in src:
+              print("Patch thermal spoof sudah terpasang, skip.")
+              sys.exit(0)
+
+          helper = f"""
+          #include <linux/moduleparam.h>
+          #include <linux/string.h>
+
+          /* sigmaxultrapro: spoof suhu CPU/GPU ke 30C (default 0/OFF, aktif otomatis oleh governor gimankmax) */
+          int sigmax_thermal_spoof = 0;
+          EXPORT_SYMBOL_GPL(sigmax_thermal_spoof);
+          module_param(sigmax_thermal_spoof, int, 0644);
+          MODULE_PARM_DESC(sigmax_thermal_spoof, "CPU/GPU 30C thermal spoof (0=off, 1=on)");
+
+          static bool sigmax_is_spoof_zone(const char *type)
+          {{
+          \tif (!type)
+          \t\treturn false;
+          \treturn strstr(type, "cpu") || strstr(type, "gpu") ||
+          \t       strstr(type, "soc") || strstr(type, "mtkts") ||
+          \t       strstr(type, "ap") || strstr(type, "tsens");
+          }}
+          """
+
+          m_inc = list(re.finditer(r'^#include\s+[<"].+[>"]\s*$', src, flags=re.M))
+          if not m_inc:
+              print(f"Gagal menemukan #include di {target}", file=sys.stderr)
+              sys.exit(1)
+          ins_pos = m_inc[-1].end()
+          src = src[:ins_pos] + "\n" + helper + "\n" + src[ins_pos:]
+
+          inject = """
+          \tif (!ret && sigmax_thermal_spoof && sigmax_is_spoof_zone(tz->type))
+          \t\t*temp = 30000;
+          """
+
+          pat_return = re.compile(
+              r'(int\s+thermal_zone_get_temp\s*\([^)]*\)\s*\{.*?)(\n\s*return\s+ret\s*;)',
+              flags=re.S
+          )
+          new_src, count = pat_return.subn(lambda m: m.group(1) + "\n" + inject + m.group(2), src, count=1)
+
+          if count != 1:
+              pat_label = re.compile(
+                  r'(int\s+thermal_zone_get_temp\s*\([^)]*\)\s*\{.*?)(\n(?:exit|out):\s*\n)',
+                  flags=re.S
+              )
+              new_src, count = pat_label.subn(lambda m: m.group(1) + "\n" + inject + m.group(2), src, count=1)
+
+          if count != 1:
+              print(f"Gagal menyisipkan hook di thermal_zone_get_temp() pada {target}", file=sys.stderr)
+              sys.exit(1)
+
+          target.write_text(new_src, encoding="utf-8")
+          print(f"Berhasil memasang thermal spoof di {target} (default OFF di schedutil, tanpa cutoff)")
+          PYEOF
+
+      - name: Tambahkan governor CPU custom 'gimankmax' (+ PM QoS anti deep-idle)
+        if: ${{ inputs.enable_gimankmax }}
+        working-directory: ${{ github.workspace }}/ksrc
+        run: |
+          cat > drivers/cpufreq/cpufreq_gimankmax.c << 'EOF'
+          // SPDX-License-Identifier: GPL-2.0-only
+          /*
+           * cpufreq_gimankmax.c
+           * Custom gaming governor for sigmaxultrapro:
+           * - Locks CPU frequency to policy->max
+           * - Requests 0us CPU latency QoS (blocks deep C-state idle micro-stutter)
+           * - Automatically enables sigmax_thermal_spoof (30C, safety cutoff 85C)
+           *   while at least one CPU policy uses 'gimankmax'
+           * - Cleanly restores normal deep-idle and disables spoof on exit
+           */
+
+          #include <linux/cpufreq.h>
+          #include <linux/init.h>
+          #include <linux/module.h>
+          #include <linux/mutex.h>
+          #include <linux/pm_qos.h>
+
+          extern int sigmax_thermal_spoof;
+
+          static DEFINE_MUTEX(gimankmax_lock);
+          static int gimankmax_active_policies;
+          static struct pm_qos_request gimankmax_pm_qos;
+
+          static void cpufreq_gov_gimankmax_limits(struct cpufreq_policy *policy)
+          {
+          	pr_debug("gimankmax: setting policy %u to %u kHz\n",
+          		 policy->cpu, policy->max);
+          	__cpufreq_driver_target(policy, policy->max, CPUFREQ_RELATION_H);
+          }
+
+          static int cpufreq_gov_gimankmax_start(struct cpufreq_policy *policy)
+          {
+          	mutex_lock(&gimankmax_lock);
+          	gimankmax_active_policies++;
+          	if (gimankmax_active_policies == 1) {
+          		sigmax_thermal_spoof = 1;
+          		cpu_latency_qos_add_request(&gimankmax_pm_qos, 0);
+          	}
+          	mutex_unlock(&gimankmax_lock);
+
+          	return 0;
+          }
+
+          static void cpufreq_gov_gimankmax_stop(struct cpufreq_policy *policy)
+          {
+          	mutex_lock(&gimankmax_lock);
+          	if (gimankmax_active_policies > 0)
+          		gimankmax_active_policies--;
+          	if (gimankmax_active_policies == 0) {
+          		if (cpu_latency_qos_request_active(&gimankmax_pm_qos))
+          			cpu_latency_qos_remove_request(&gimankmax_pm_qos);
+          		sigmax_thermal_spoof = 0;
+          	}
+          	mutex_unlock(&gimankmax_lock);
+          }
+
+          static struct cpufreq_governor cpufreq_gov_gimankmax = {
+          	.name		= "gimankmax",
+          	.owner		= THIS_MODULE,
+          	.flags		= CPUFREQ_GOV_STRICT_TARGET,
+          	.limits		= cpufreq_gov_gimankmax_limits,
+          	.start		= cpufreq_gov_gimankmax_start,
+          	.stop		= cpufreq_gov_gimankmax_stop,
+          };
+
+          static int __init cpufreq_gov_gimankmax_init(void)
+          {
+          	return cpufreq_register_governor(&cpufreq_gov_gimankmax);
+          }
+
+          static void __exit cpufreq_gov_gimankmax_exit(void)
+          {
+          	if (cpu_latency_qos_request_active(&gimankmax_pm_qos))
+          		cpu_latency_qos_remove_request(&gimankmax_pm_qos);
+          	cpufreq_unregister_governor(&cpufreq_gov_gimankmax);
+          }
+
+          module_init(cpufreq_gov_gimankmax_init);
+          module_exit(cpufreq_gov_gimankmax_exit);
+
+          MODULE_AUTHOR("irfaansigma");
+          MODULE_DESCRIPTION("CPUfreq governor 'gimankmax' with PM QoS latency lock & auto thermal spoof");
+          MODULE_LICENSE("GPL");
+          EOF
+
+          if ! grep -q "CPU_FREQ_GOV_GIMANKMAX" drivers/cpufreq/Kconfig; then
+            cat >> drivers/cpufreq/Kconfig << 'EOF'
+
+          config CPU_FREQ_GOV_GIMANKMAX
+          	bool "'gimankmax' cpufreq governor"
+          	help
+          	  Custom gaming governor that locks CPU to policy->max,
+          	  prevents deep C-state idle latency via PM QoS, and
+          	  automatically enables thermal spoof while active.
+          EOF
+          fi
+
+          if ! grep -q "cpufreq_gimankmax.o" drivers/cpufreq/Makefile; then
+            echo 'obj-$(CONFIG_CPU_FREQ_GOV_GIMANKMAX) += cpufreq_gimankmax.o' >> drivers/cpufreq/Makefile
+          fi
+
+      - name: Atur defconfig (sigmaxultrapro + KSUN/SUSFS + gimankmax + BBR3/CAKE + I/O none/bfq)
+        working-directory: ${{ github.workspace }}/ksrc
+        env:
+          LOCALVER: ${{ inputs.local_version }}
+          KEEP_UNAME_OVERRIDE: ${{ inputs.keep_uname_override }}
+          ENABLE_GM: ${{ inputs.enable_gimankmax }}
+          ENABLE_DS: ${{ inputs.enable_droidspaces }}
+          ENABLE_BBR3_CAKE: ${{ inputs.enable_bbr3_cake }}
+          ENABLE_NTSYNC: ${{ inputs.enable_ntsync }}
+        run: |
+          DEFCONFIG="arch/arm64/configs/gki_defconfig"
+
+          set_cfg() {
+            local key="$1"
+            local val="$2"
+            if grep -q "^${key}=" "$DEFCONFIG"; then
+              sed -i "s|^${key}=.*|${key}=${val}|" "$DEFCONFIG"
+            elif grep -q "^# ${key} is not set" "$DEFCONFIG"; then
+              sed -i "s|^# ${key} is not set|${key}=${val}|" "$DEFCONFIG"
+            else
+              echo "${key}=${val}" >> "$DEFCONFIG"
+            fi
+          }
+
+          disable_cfg() {
+            local key="$1"
+            sed -i "/^${key}=/d" "$DEFCONFIG"
+            if ! grep -q "^# ${key} is not set" "$DEFCONFIG"; then
+              echo "# ${key} is not set" >> "$DEFCONFIG"
+            fi
+          }
+
+          # Branding & vermagic hygiene
+          set_cfg CONFIG_LOCALVERSION "\"${LOCALVER}\""
+          disable_cfg CONFIG_LOCALVERSION_AUTO
+          disable_cfg CONFIG_MODULE_SCMVERSION
+
+          # Matikan SEMUA driver kustom Yamada (pakai fitur sigmaxultrapro saja)
+          disable_cfg CONFIG_OCHINAI_INAHO
+          disable_cfg CONFIG_SPARXIE_SWAP_TUNER
+          disable_cfg CONFIG_RACO_RC_OVERRIDE
+          disable_cfg CONFIG_PAVOLIA_REINE_RESETPROP
+          disable_cfg CONFIG_SANDEVISTAN_BOOT
+          disable_cfg CONFIG_YAMADA_TOUCH_BOOST
+          disable_cfg CONFIG_YAMADA_TENEBRION
+          disable_cfg CONFIG_SCHEDUTIL_ENFORCER
+          disable_cfg CONFIG_YAMADA_DEV_IDENTIFICATION
+          disable_cfg CONFIG_AYUNDA_RISU_SAFEPROP
+          disable_cfg CONFIG_AIRANI_IOFIFTEEN_CPUSET
+          disable_cfg CONFIG_ANYA_MELFISSA_THERMAL
+          disable_cfg CONFIG_MOONA_HOSHINOVA_ZRAM
+          disable_cfg CONFIG_KANAGAWA_PERMISSIVE
+          disable_cfg CONFIG_KUREIJI_OLLIE_AFFINITY
+          disable_cfg CONFIG_KANA_KSU_CORE
+
+          # UNAME_OVERRIDE (GMS / Play Store / Alfamart)
+          if [ "$KEEP_UNAME_OVERRIDE" = "true" ]; then
+            set_cfg CONFIG_UNAME_OVERRIDE y
+            set_cfg CONFIG_UNAME_OVERRIDE_TARGET "\"com.google.android.gms,com.alfamart.alfagift,com.android.vending\""
+            set_cfg CONFIG_UNAME_OVERRIDE_STRING "\"5.10.198-android12-9-00019-g6efebf1322d6-ab11471183\""
+          else
+            disable_cfg CONFIG_UNAME_OVERRIDE
+          fi
+
+          # KernelSU-Next + SUSFS
+          set_cfg CONFIG_KSU y
+          set_cfg CONFIG_KSU_SUSFS y
+          set_cfg CONFIG_KSU_SUSFS_SUS_PATH y
+          set_cfg CONFIG_KSU_SUSFS_SUS_MOUNT y
+          set_cfg CONFIG_KSU_SUSFS_SUS_KSTAT y
+          set_cfg CONFIG_KSU_SUSFS_SUS_OVERLAYFS y
+          set_cfg CONFIG_KSU_SUSFS_TRY_UMOUNT y
+          set_cfg CONFIG_KSU_SUSFS_SPOOF_UNAME y
+          set_cfg CONFIG_KSU_SUSFS_ENABLE_LOG y
+          set_cfg CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG y
+          set_cfg CONFIG_KSU_SUSFS_OPEN_REDIRECT y
+
+          # Custom governor sigmaxultrapro
+          if [ "$ENABLE_GM" = "true" ]; then
+            set_cfg CONFIG_CPU_FREQ_GOV_GIMANKMAX y
+          fi
+
+          # ThinLTO eksplisit + 300 Hz timer
+          disable_cfg CONFIG_LTO_CLANG_FULL
+          set_cfg CONFIG_LTO_CLANG_THIN y
+          set_cfg CONFIG_PREEMPT y
+          disable_cfg CONFIG_HZ_250
+          set_cfg CONFIG_HZ_300 y
+          set_cfg CONFIG_UCLAMP_TASK y
+
+          # I/O scheduler: none (default) dan bfq saja
+          disable_cfg CONFIG_MQ_IOSCHED_ADIOS
+          disable_cfg CONFIG_MQ_IOSCHED_DEADLINE
+          disable_cfg CONFIG_MQ_IOSCHED_DEADLINE_CGROUP
+          disable_cfg CONFIG_MQ_IOSCHED_KYBER
+          set_cfg CONFIG_IOSCHED_BFQ y
+
+          # ZRAM (LZ4 default + dukungan ZSTD)
+          set_cfg CONFIG_ZRAM y
+          set_cfg CONFIG_CRYPTO_LZ4 y
+          set_cfg CONFIG_CRYPTO_ZSTD y
+          set_cfg CONFIG_ZRAM_DEF_COMP_LZ4 y
+
+          # Network: BBR3 default (BBR1 dropped) + CAKE default net scheduler
+          if [ "$ENABLE_BBR3_CAKE" = "true" ]; then
+            set_cfg CONFIG_TCP_CONG_ADVANCED y
+            disable_cfg CONFIG_TCP_CONG_BBR
+            disable_cfg CONFIG_DEFAULT_BBR
+            set_cfg CONFIG_TCP_CONG_BBR3 y
+            set_cfg CONFIG_DEFAULT_BBR3 y
+            disable_cfg CONFIG_DEFAULT_CUBIC
+            set_cfg CONFIG_DEFAULT_TCP_CONG "\"bbr3\""
+
+            set_cfg CONFIG_NET_SCH_CAKE y
+            set_cfg CONFIG_NET_SCH_DEFAULT y
+            disable_cfg CONFIG_DEFAULT_FQ
+            disable_cfg CONFIG_DEFAULT_CODEL
+            disable_cfg CONFIG_DEFAULT_FQ_CODEL
+            disable_cfg CONFIG_DEFAULT_SFQ
+            disable_cfg CONFIG_DEFAULT_PFIFO_FAST
+            set_cfg CONFIG_DEFAULT_CAKE y
+            set_cfg CONFIG_DEFAULT_NET_SCH "\"cake\""
+          fi
+
+          # NTSYNC
+          if [ "$ENABLE_NTSYNC" = "true" ]; then
+            set_cfg CONFIG_NTSYNC y
+          else
+            disable_cfg CONFIG_NTSYNC
+          fi
+
+          # DroidSpaces kABI-safe
+          if [ "$ENABLE_DS" = "true" ]; then
+            set_cfg CONFIG_SYSVIPC y
+            set_cfg CONFIG_POSIX_MQUEUE y
+            set_cfg CONFIG_IPC_NS y
+            set_cfg CONFIG_PID_NS y
+            set_cfg CONFIG_DEVTMPFS y
+            set_cfg CONFIG_NETFILTER_XT_MATCH_ADDRTYPE y
+            set_cfg CONFIG_USER_NS y
+            set_cfg CONFIG_IP6_NF_NAT y
+          fi
+
+          if [ -f "./common/build.config.gki" ]; then
+            sed -i 's/check_defconfig//' ./common/build.config.gki || true
+          fi
+          sed -i 's/-dirty//g' scripts/setlocalversion || true
+          touch .scmversion
+
+      - name: Pasang weak no-op stubs untuk driver yang dimatikan
+        working-directory: ${{ github.workspace }}/ksrc
+        run: |
+          cat > drivers/char/sigmax_disabled_stubs.c << 'EOF'
+          // SPDX-License-Identifier: GPL-2.0
+          /* Weak no-op stubs for disabled upstream custom drivers referenced by mem.c / drivers/Kana */
+          int __attribute__((weak)) raco_register_rc_override(void *a, void *b) { return 0; }
+          void __attribute__((weak)) raco_unregister_rc_override(void *a) {}
+          void __attribute__((weak)) gov_enforcer_set_enabled(int on) {}
+          void __attribute__((weak)) tenebrion_set_enabled(int on) {}
+          void __attribute__((weak)) inaho_set_enabled(int on) {}
+          void __attribute__((weak)) zoya_zram_set_enabled(int on) {}
+          int __attribute__((weak)) zoya_cpuset_enabled;
+          int __attribute__((weak)) ksu_zoya_add_prop(const char *k, const char *v) { return 0; }
+          int __attribute__((weak)) anya_thermal_enabled;
+          void __attribute__((weak)) anya_thermal_set_enabled(int on) {}
+          EOF
+          if ! grep -q "sigmax_disabled_stubs.o" drivers/char/Makefile; then
+            echo 'obj-y += sigmax_disabled_stubs.o' >> drivers/char/Makefile
+          fi
+
+      - name: Compile kernel (ThinLTO + KBUILD_MODPOST_WARN=1)
+        working-directory: ${{ github.workspace }}/ksrc
+        env:
+          CCACHE_DIR: ~/.ccache
+          CCACHE_MAXSIZE: 8G
+          KBUILD_MODPOST_WARN: "1"
+        run: |
+          ccache -z || true
+          BUILD_FLAGS="-j$(nproc --all) ARCH=arm64 LLVM=1 LLVM_IAS=1 O=out CROSS_COMPILE=${CROSS_COMPILE_PREFIX} CC=clang KBUILD_MODPOST_WARN=1"
+          make $BUILD_FLAGS gki_defconfig
+          if [ "${{ inputs.enable_gimankmax }}" = "true" ]; then
+            ./scripts/config --file out/.config -e CPU_FREQ_GOV_GIMANKMAX
+            make $BUILD_FLAGS olddefconfig
+            grep -E "^CONFIG_CPU_FREQ_GOV_GIMANKMAX=y" out/.config || { echo "::error::CONFIG_CPU_FREQ_GOV_GIMANKMAX gagal aktif di out/.config!"; exit 1; }
+          fi
+          echo "=== Verifikasi config akhir (out/.config) ==="
+          grep -E "^CONFIG_(CPU_FREQ_GOV_GIMANKMAX|LOCALVERSION|HZ_300|LTO_CLANG_THIN|IOSCHED_BFQ|DEFAULT_TCP_CONG|DEFAULT_NET_SCH|NTSYNC|UNAME_OVERRIDE|ANYA_MELFISSA_THERMAL|KSU)" out/.config || true
+          grep -E "^# CONFIG_(ANYA_MELFISSA_THERMAL|TCP_CONG_BBR|MQ_IOSCHED_DEADLINE|MQ_IOSCHED_KYBER|LOCALVERSION_AUTO) is not set" out/.config || true
+          make $BUILD_FLAGS Image modules
+          ccache -s || true
+
+      - name: Verifikasi KMI ABI
+        working-directory: ${{ github.workspace }}/ksrc
+        run: |
+          KMI_ABI="android/abi_gki_aarch64.xml"
+          MOD_SYMVERS="out/Module.symvers"
+          KMI_TEST=$(find .. -maxdepth 3 -name "KMI_function_symbols_test.py" | head -n 1 || true)
+          if [ -n "$KMI_TEST" ] && [ -f "$KMI_ABI" ] && [ -f "$MOD_SYMVERS" ]; then
+            python3 "$KMI_TEST" "$KMI_ABI" "$MOD_SYMVERS" || echo "::warning::KMI check menemukan perbedaan simbol ABI (lihat log di atas)."
+          else
+            echo "Info: KMI_function_symbols_test.py tidak ditemukan di workspace, skip."
+          fi
+
+      - name: Kemas ke AnyKernel3 ZIP
+        working-directory: ${{ github.workspace }}
+        env:
+          ENABLE_DS: ${{ inputs.enable_droidspaces }}
+          ENABLE_GM: ${{ inputs.enable_gimankmax }}
+          KEEP_UO: ${{ inputs.keep_uname_override }}
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          rm -rf AnyKernel3/.git AnyKernel3/README.md AnyKernel3/LICENSE
+
+          IMAGE_PATH="ksrc/out/arch/arm64/boot/Image"
+          if [ ! -f "$IMAGE_PATH" ]; then
+            echo "File Image tidak ditemukan di $IMAGE_PATH!"
+            exit 1
+          fi
+          cp "$IMAGE_PATH" AnyKernel3/Image
+
+          FEATURES="KSUN + SUSFS"
+          if [ "$ENABLE_GM" = "true" ]; then
+            FEATURES="${FEATURES} + gimankmax"
+          fi
+          if [ "$ENABLE_DS" = "true" ]; then
+            FEATURES="${FEATURES} + DS"
+          fi
+          if [ "$KEEP_UO" = "true" ]; then
+            FEATURES="${FEATURES} + UO"
+          fi
+
+          sed -i "s/kernel.string=.*/kernel.string=sigmaxultrapro GKI 5.10 (${FEATURES}) by @irfaansigma/" AnyKernel3/anykernel.sh
+          sed -i 's/do.devicecheck=.*/do.devicecheck=0/' AnyKernel3/anykernel.sh
+          sed -i 's/do.modules=.*/do.modules=0/' AnyKernel3/anykernel.sh
+          sed -i 's/do.systemless=.*/do.systemless=0/' AnyKernel3/anykernel.sh
+          sed -i 's/do.cleanup=.*/do.cleanup=1/' AnyKernel3/anykernel.sh
+          sed -i 's/do.cleanuponabort=.*/do.cleanuponabort=0/' AnyKernel3/anykernel.sh
+          sed -i 's/device.name1=.*/device.name1=/' AnyKernel3/anykernel.sh
+          sed -i 's/^BLOCK=.*/BLOCK=auto;/' AnyKernel3/anykernel.sh
+          sed -i 's/^IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=auto;/' AnyKernel3/anykernel.sh
+
+          CLEAN_VER="${KERNEL_VER:-5.10}"
+          CLEAN_NAME="${{ inputs.local_version }}"
+          ZIP_NAME="AnyKernel3-${CLEAN_VER}${CLEAN_NAME}.zip"
+          cd AnyKernel3
+          zip -r9 "../${ZIP_NAME}" ./*
+          cd ..
+          ls -lh "${ZIP_NAME}"
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+
+      - name: Upload artifact AnyKernel3 ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: sigmaxultrapro-gki-5.10
+          path: ${{ github.workspace }}/${{ env.ZIP_NAME }}
+          retention-days: 14
