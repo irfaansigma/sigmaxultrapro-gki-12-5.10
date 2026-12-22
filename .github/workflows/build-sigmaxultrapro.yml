@@ -31,11 +31,11 @@ on:
         required: true
         default: true
         type: boolean
-      spoof_cutoff_mc:
-        description: "Batas aman suhu asli (millidegree C, 85000 = 85C)"
+      enable_upstream_lts:
+        description: "Merge upstream android12-5.10-lts terbaru (misal 5.10.276+)"
         required: true
-        default: "85000"
-        type: string
+        default: true
+        type: boolean
       enable_droidspaces:
         description: "Aktifkan DroidSpaces (kABI-safe GKI 5.10)"
         required: true
@@ -100,7 +100,23 @@ jobs:
           cd ksrc
           KERNEL_VER=$(make kernelversion)
           echo "KERNEL_VER=${KERNEL_VER}" >> "$GITHUB_ENV"
-          echo "Detected kernel version: ${KERNEL_VER}"
+          echo "Detected base kernel version: ${KERNEL_VER}"
+
+      - name: Merge upstream android12-5.10-lts terbaru (jika diaktifkan)
+        if: ${{ inputs.enable_upstream_lts }}
+        working-directory: ${{ github.workspace }}/ksrc
+        run: |
+          git remote add upstream https://android.googlesource.com/kernel/common || git remote set-url upstream https://android.googlesource.com/kernel/common
+          git fetch --depth=50 upstream android12-5.10-lts
+          if git merge --no-edit -X ours upstream/android12-5.10-lts; then
+            KERNEL_VER=$(make kernelversion)
+            echo "KERNEL_VER=${KERNEL_VER}" >> "$GITHUB_ENV"
+            echo "Merged upstream LTS successfully! New kernel version: ${KERNEL_VER}"
+          else
+            echo "::error::Konflik merge upstream android12-5.10-lts! Daftar file konflik:"
+            git diff --name-only --diff-filter=U
+            exit 1
+          fi
 
       - name: Download AOSP Clang 12.0.5 (r416183b) & GCC fallback
         working-directory: ${{ github.workspace }}
@@ -166,16 +182,14 @@ jobs:
             patch -p1 --forward < "${PATCH_DIR}/002.5.10_or_lower_use_android_abi_padding_for_posix_mqueue.patch" || echo "Info: Patch 002 sudah ada di source tree."
           fi
 
-      - name: Pasang thermal spoof (auto-linked ke gimankmax, default OFF di schedutil)
+      - name: Pasang thermal spoof (auto-linked ke gimankmax, default OFF di schedutil, tanpa batas cutoff)
         if: ${{ inputs.enable_gimankmax }}
         working-directory: ${{ github.workspace }}/ksrc
-        env:
-          CUTOFF_MC: ${{ inputs.spoof_cutoff_mc }}
         run: |
+          echo "Memeriksa apakah ada spoof/hook thermal bawaan di source tree..."
+          grep -rnE "30000|anya_thermal|melfissa|thermal_spoof" drivers/thermal/ drivers/Kana/ 2>/dev/null || true
           python3 - << 'PYEOF'
-          import os, pathlib, re, sys
-
-          cutoff = int(os.environ.get("CUTOFF_MC", "85000"))
+          import pathlib, re, sys
 
           candidates = [
               pathlib.Path("drivers/thermal/thermal_helpers.c"),
@@ -225,11 +239,9 @@ jobs:
           ins_pos = m_inc[-1].end()
           src = src[:ins_pos] + "\n" + helper + "\n" + src[ins_pos:]
 
-          inject = f"""
-          \tif (!ret && sigmax_thermal_spoof && sigmax_is_spoof_zone(tz->type)) {{
-          \t\tif (*temp < {cutoff})
-          \t\t\t*temp = 30000;
-          \t}}
+          inject = """
+          \tif (!ret && sigmax_thermal_spoof && sigmax_is_spoof_zone(tz->type))
+          \t\t*temp = 30000;
           """
 
           pat_return = re.compile(
@@ -250,7 +262,7 @@ jobs:
               sys.exit(1)
 
           target.write_text(new_src, encoding="utf-8")
-          print(f"Berhasil memasang thermal spoof di {target} (default OFF, safety cutoff {cutoff} mC)")
+          print(f"Berhasil memasang thermal spoof di {target} (default OFF di schedutil, tanpa cutoff)")
           PYEOF
 
       - name: Tambahkan governor CPU custom 'gimankmax' (+ PM QoS anti deep-idle)
@@ -522,6 +534,8 @@ jobs:
           void __attribute__((weak)) zoya_zram_set_enabled(int on) {}
           int __attribute__((weak)) zoya_cpuset_enabled;
           int __attribute__((weak)) ksu_zoya_add_prop(const char *k, const char *v) { return 0; }
+          int __attribute__((weak)) anya_thermal_enabled;
+          void __attribute__((weak)) anya_thermal_set_enabled(int on) {}
           EOF
           if ! grep -q "sigmax_disabled_stubs.o" drivers/char/Makefile; then
             echo 'obj-y += sigmax_disabled_stubs.o' >> drivers/char/Makefile
@@ -537,6 +551,14 @@ jobs:
           ccache -z || true
           BUILD_FLAGS="-j$(nproc --all) ARCH=arm64 LLVM=1 LLVM_IAS=1 O=out CROSS_COMPILE=${CROSS_COMPILE_PREFIX} CC=clang KBUILD_MODPOST_WARN=1"
           make $BUILD_FLAGS gki_defconfig
+          if [ "${{ inputs.enable_gimankmax }}" = "true" ]; then
+            ./scripts/config --file out/.config -e CPU_FREQ_GOV_GIMANKMAX
+            make $BUILD_FLAGS olddefconfig
+            grep -E "^CONFIG_CPU_FREQ_GOV_GIMANKMAX=y" out/.config || { echo "::error::CONFIG_CPU_FREQ_GOV_GIMANKMAX gagal aktif di out/.config!"; exit 1; }
+          fi
+          echo "=== Verifikasi config akhir (out/.config) ==="
+          grep -E "^CONFIG_(CPU_FREQ_GOV_GIMANKMAX|LOCALVERSION|HZ_300|LTO_CLANG_THIN|IOSCHED_BFQ|DEFAULT_TCP_CONG|DEFAULT_NET_SCH|NTSYNC|UNAME_OVERRIDE|ANYA_MELFISSA_THERMAL|KSU)" out/.config || true
+          grep -E "^# CONFIG_(ANYA_MELFISSA_THERMAL|TCP_CONG_BBR|MQ_IOSCHED_DEADLINE|MQ_IOSCHED_KYBER|LOCALVERSION_AUTO) is not set" out/.config || true
           make $BUILD_FLAGS Image modules
           ccache -s || true
 
