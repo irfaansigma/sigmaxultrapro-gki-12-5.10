@@ -3,14 +3,14 @@ name: Build GKI 5.10 sigmaxultrapro
 on:
   workflow_dispatch:
     inputs:
-      kernel_branch:
-        description: "Branch manifest Google GKI 5.10"
+      src_branch:
+        description: "Branch source kernel GKI 5.10"
         required: true
-        default: "common-android12-5.10-lts"
+        default: "zoyakernel-stable"
         type: choice
         options:
-          - common-android12-5.10-lts
-          - common-android12-5.10
+          - zoyakernel-stable
+          - zoyakernel-experimental
       local_version:
         description: "Nama kernel (localversion)"
         required: true
@@ -21,6 +21,11 @@ on:
         required: true
         default: "v3.4.2"
         type: string
+      keep_uname_override:
+        description: "Aktifkan CONFIG_UNAME_OVERRIDE (GMS/Play Store/Alfamart)"
+        required: true
+        default: true
+        type: boolean
       enable_gimankmax:
         description: "Tambahkan governor CPU custom 'gimankmax' (lock max + PM QoS + auto spoof 30C)"
         required: true
@@ -32,30 +37,20 @@ on:
         default: "85000"
         type: string
       enable_droidspaces:
-        description: "Aktifkan DroidSpaces (lengkap dengan patch kABI GKI 5.10)"
+        description: "Aktifkan DroidSpaces (kABI-safe GKI 5.10)"
         required: true
         default: true
         type: boolean
       enable_bbr3_cake:
-        description: "TCP BBR3 default (drop BBR1) + CAKE default net scheduler"
+        description: "TCP BBR3 default (BBR1 didrop) + CAKE default net scheduler"
         required: true
         default: true
         type: boolean
-      bbr3_patch_url:
-        description: "URL raw patch BBRv3 untuk Linux 5.10 (opsional, atau taruh di patches/bbr3/*.patch)"
-        required: false
-        default: ""
-        type: string
       enable_ntsync:
-        description: "Aktifkan NTSYNC (butuh patch backport Linux 5.10)"
+        description: "Aktifkan NTSYNC"
         required: true
         default: true
         type: boolean
-      ntsync_patch_url:
-        description: "URL raw patch NTSYNC untuk Linux 5.10 (opsional, atau taruh di patches/ntsync/*.patch)"
-        required: false
-        default: ""
-        type: string
 
 permissions:
   contents: read
@@ -67,11 +62,6 @@ jobs:
     timeout-minutes: 180
 
     steps:
-      - name: Checkout repo workflow (untuk folder patches/ opsional)
-        uses: actions/checkout@v4
-        with:
-          path: repo_files
-
       - name: Bersihkan disk runner biar lega
         run: |
           df -h
@@ -88,11 +78,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential ccache curl flex git \
+            bc bison build-essential ccache cpio curl flex git \
             libelf-dev libncurses5-dev libssl-dev lz4 \
-            python3 python3-pip rsync unzip zip zstd
-          sudo curl -sL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
-          sudo chmod a+rx /usr/local/bin/repo
+            python3 python3-pip rsync tar unzip zip zstd
           git config --global user.name "sigmaxultrapro-builder"
           git config --global user.email "builder@users.noreply.github.com"
 
@@ -100,140 +88,87 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.ccache
-          key: ccache-gki510-${{ inputs.kernel_branch }}-${{ github.run_id }}
+          key: ccache-gki510-${{ inputs.src_branch }}-${{ github.run_id }}
           restore-keys: |
-            ccache-gki510-${{ inputs.kernel_branch }}-
+            ccache-gki510-${{ inputs.src_branch }}-
             ccache-gki510-
 
-      - name: Sync source Google GKI 5.10 terbaru (shallow)
+      - name: Clone base kernel GKI 5.10 (shallow)
         working-directory: ${{ github.workspace }}
         run: |
-          mkdir -p android-kernel
-          cd android-kernel
-          repo init --depth=1 -u https://android.googlesource.com/kernel/manifest -b "${{ inputs.kernel_branch }}"
-          repo sync -c -j"$(nproc)" --no-tags --no-clone-bundle --optimized-fetch
-          cd common
-          SUBLEVEL=$(grep -E '^SUBLEVEL =' Makefile | awk '{print $3}')
-          echo "KERNEL_VER=5.10.${SUBLEVEL}" >> "$GITHUB_ENV"
-          echo "Detected kernel version: 5.10.${SUBLEVEL}"
+          git clone --depth=1 https://github.com/LoggingNewMemory/ZoyaKernel-android12-5.10.git -b "${{ inputs.src_branch }}" ksrc
+          cd ksrc
+          KERNEL_VER=$(make kernelversion)
+          echo "KERNEL_VER=${KERNEL_VER}" >> "$GITHUB_ENV"
+          echo "Detected kernel version: ${KERNEL_VER}"
 
-      - name: Pasang KernelSU-Next (${{ inputs.ksu_ref }}) & SUSFS gki-android12-5.10
-        working-directory: ${{ github.workspace }}/android-kernel
+      - name: Download AOSP Clang 12.0.5 (r416183b) & GCC fallback
+        working-directory: ${{ github.workspace }}
+        run: |
+          mkdir -p clang
+          curl -fSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master-kernel-build-2021/clang-r416183b.tar.gz" -o clang-r416183b.tar.gz
+          tar -xzf clang-r416183b.tar.gz -C clang
+          rm -f clang-r416183b.tar.gz
+
+          echo "$PWD/clang/bin" >> "$GITHUB_PATH"
+          if ! ls clang/bin | grep -q "aarch64-linux-gnu"; then
+            git clone --depth=1 https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-gnu-9.3 gcc
+            echo "$PWD/gcc/bin" >> "$GITHUB_PATH"
+            echo "CROSS_COMPILE_PREFIX=aarch64-linux-" >> "$GITHUB_ENV"
+          else
+            echo "CROSS_COMPILE_PREFIX=aarch64-linux-gnu-" >> "$GITHUB_ENV"
+          fi
+          clang/bin/clang --version | head -n 1
+
+      - name: Pasang KernelSU-Next (${{ inputs.ksu_ref }}) & SUSFS (jika belum ada di tree)
+        working-directory: ${{ github.workspace }}/ksrc
         env:
           KSU_REF: ${{ inputs.ksu_ref }}
         run: |
-          cd common
+          if [ -d KernelSU-Next ] || [ -d KernelSU ]; then
+            echo "Info: folder KernelSU lama ditemukan di source tree, mengganti dengan ${KSU_REF}..."
+            rm -rf KernelSU-Next KernelSU drivers/kernelsu
+          fi
+
           if [ "$KSU_REF" = "dev-susfs" ]; then
             curl -LSs "https://raw.githubusercontent.com/pershoot/KernelSU-Next/dev-susfs/kernel/setup.sh" | bash -s dev-susfs
           else
             curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/${KSU_REF}/kernel/setup.sh" | bash -s "${KSU_REF}"
           fi
 
-          cd ..
-          git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git -b gki-android12-5.10 susfs4ksu
-
-          cp -r susfs4ksu/kernel_patches/fs/* common/fs/
-          cp -r susfs4ksu/kernel_patches/include/linux/* common/include/linux/
-
-          cd common
-          if [ -f ../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch ]; then
-            (cd KernelSU-Next 2>/dev/null || cd KernelSU) && patch -p1 --forward < ../../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch || true
-          fi
-          patch -p1 --forward < ../susfs4ksu/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch || true
-
-      - name: Terapkan patch kABI DroidSpaces (opsional)
-        if: ${{ inputs.enable_droidspaces }}
-        working-directory: ${{ github.workspace }}/android-kernel
-        run: |
-          git clone --depth=1 https://github.com/ravindu644/Droidspaces-OSS.git droidspaces
-          PATCH_DIR="droidspaces/Documentation/resources/kernel-patches/GKI/below-kernel-6.12"
-          cd common
-          if [ -f "../${PATCH_DIR}/001.GKI-below-6.12-fix_sysvipc_kabi_6_7_8.patch" ]; then
-            patch -p1 --forward < "../${PATCH_DIR}/001.GKI-below-6.12-fix_sysvipc_kabi_6_7_8.patch"
+          if [ ! -f include/linux/susfs.h ]; then
+            echo "SUSFS belum terpasang di source tree, memasang susfs4ksu gki-android12-5.10..."
+            git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git -b gki-android12-5.10 ../susfs4ksu
+            cp -r ../susfs4ksu/kernel_patches/fs/* fs/
+            cp -r ../susfs4ksu/kernel_patches/include/linux/* include/linux/
+            if [ -f ../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch ]; then
+              (cd KernelSU-Next 2>/dev/null || cd KernelSU) && patch -p1 --forward < ../../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch || true
+            fi
+            patch -p1 --forward < ../susfs4ksu/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch || true
           else
-            echo "Peringatan: Patch 001 tidak ditemukan di ${PATCH_DIR}"
-            ls -la "../${PATCH_DIR}" || true
-            exit 1
-          fi
-          if [ -f "../${PATCH_DIR}/002.5.10_or_lower_use_android_abi_padding_for_posix_mqueue.patch" ]; then
-            patch -p1 --forward < "../${PATCH_DIR}/002.5.10_or_lower_use_android_abi_padding_for_posix_mqueue.patch"
-          fi
-
-      - name: Terapkan patch backport BBRv3 (jika tersedia)
-        if: ${{ inputs.enable_bbr3_cake }}
-        working-directory: ${{ github.workspace }}/android-kernel/common
-        env:
-          BBR3_URL: ${{ inputs.bbr3_patch_url }}
-        run: |
-          BBR3_APPLIED=false
-          PATCH_SRC="${{ github.workspace }}/repo_files/patches/bbr3"
-
-          if [ -n "$BBR3_URL" ]; then
-            echo "Mengunduh patch BBRv3 dari URL..."
-            if curl -fsSL "$BBR3_URL" -o /tmp/bbr3.patch && patch -p1 --forward < /tmp/bbr3.patch; then
-              BBR3_APPLIED=true
-            else
-              echo "::warning::Patch BBRv3 dari URL gagal diterapkan."
+            echo "SUSFS sudah ada di source tree, melewati patch kernel utama."
+            git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git -b gki-android12-5.10 ../susfs4ksu
+            if [ -f ../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch ]; then
+              (cd KernelSU-Next 2>/dev/null || cd KernelSU) && patch -p1 --forward < ../../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch || true
             fi
-          elif [ -d "$PATCH_SRC" ] && ls "$PATCH_SRC"/*.patch >/dev/null 2>&1; then
-            echo "Menerapkan patch BBRv3 dari repo_files/patches/bbr3/..."
-            BBR3_APPLIED=true
-            for p in "$PATCH_SRC"/*.patch; do
-              if ! patch -p1 --forward < "$p"; then
-                echo "::warning::Gagal menerapkan patch BBRv3: $p"
-                BBR3_APPLIED=false
-              fi
-            done
           fi
 
-          if grep -q "TCP_CONG_BBR3" net/ipv4/Kconfig 2>/dev/null; then
-            BBR3_APPLIED=true
-          fi
-
-          if [ "$BBR3_APPLIED" != "true" ]; then
-            echo "::warning::BBRv3 tidak ada di source Google GKI 5.10 bawaan dan belum ada patch di patches/bbr3/*.patch atau bbr3_patch_url. BBR1 tetap didrop; fallback aman ke cubic sampai patch BBRv3 ditambahkan."
-          fi
-          echo "BBR3_APPLIED=${BBR3_APPLIED}" >> "$GITHUB_ENV"
-
-      - name: Terapkan patch backport NTSYNC (jika tersedia)
-        if: ${{ inputs.enable_ntsync }}
-        working-directory: ${{ github.workspace }}/android-kernel/common
-        env:
-          NTSYNC_URL: ${{ inputs.ntsync_patch_url }}
+      - name: Terapkan patch kABI DroidSpaces (jika belum ada di source tree)
+        if: ${{ inputs.enable_droidspaces }}
+        working-directory: ${{ github.workspace }}/ksrc
         run: |
-          NTSYNC_APPLIED=false
-          PATCH_SRC="${{ github.workspace }}/repo_files/patches/ntsync"
-
-          if [ -n "$NTSYNC_URL" ]; then
-            echo "Mengunduh patch NTSYNC dari URL..."
-            if curl -fsSL "$NTSYNC_URL" -o /tmp/ntsync.patch && patch -p1 --forward < /tmp/ntsync.patch; then
-              NTSYNC_APPLIED=true
-            else
-              echo "::warning::Patch NTSYNC dari URL gagal diterapkan."
-            fi
-          elif [ -d "$PATCH_SRC" ] && ls "$PATCH_SRC"/*.patch >/dev/null 2>&1; then
-            echo "Menerapkan patch NTSYNC dari repo_files/patches/ntsync/..."
-            NTSYNC_APPLIED=true
-            for p in "$PATCH_SRC"/*.patch; do
-              if ! patch -p1 --forward < "$p"; then
-                echo "::warning::Gagal menerapkan patch NTSYNC: $p"
-                NTSYNC_APPLIED=false
-              fi
-            done
+          git clone --depth=1 https://github.com/ravindu644/Droidspaces-OSS.git ../droidspaces
+          PATCH_DIR="../droidspaces/Documentation/resources/kernel-patches/GKI/below-kernel-6.12"
+          if [ -f "${PATCH_DIR}/001.GKI-below-6.12-fix_sysvipc_kabi_6_7_8.patch" ]; then
+            patch -p1 --forward < "${PATCH_DIR}/001.GKI-below-6.12-fix_sysvipc_kabi_6_7_8.patch" || echo "Info: Patch 001 sudah ada di source tree."
           fi
-
-          if grep -rq "config NTSYNC" drivers/ 2>/dev/null; then
-            NTSYNC_APPLIED=true
+          if [ -f "${PATCH_DIR}/002.5.10_or_lower_use_android_abi_padding_for_posix_mqueue.patch" ]; then
+            patch -p1 --forward < "${PATCH_DIR}/002.5.10_or_lower_use_android_abi_padding_for_posix_mqueue.patch" || echo "Info: Patch 002 sudah ada di source tree."
           fi
-
-          if [ "$NTSYNC_APPLIED" != "true" ]; then
-            echo "::warning::NTSYNC tidak ada di source Google GKI 5.10 bawaan dan belum ada patch di patches/ntsync/*.patch atau ntsync_patch_url. CONFIG_NTSYNC dilewati supaya defconfig tetap bersih."
-          fi
-          echo "NTSYNC_APPLIED=${NTSYNC_APPLIED}" >> "$GITHUB_ENV"
 
       - name: Pasang thermal spoof (auto-linked ke gimankmax, default OFF di schedutil)
         if: ${{ inputs.enable_gimankmax }}
-        working-directory: ${{ github.workspace }}/android-kernel/common
+        working-directory: ${{ github.workspace }}/ksrc
         env:
           CUTOFF_MC: ${{ inputs.spoof_cutoff_mc }}
         run: |
@@ -320,7 +255,7 @@ jobs:
 
       - name: Tambahkan governor CPU custom 'gimankmax' (+ PM QoS anti deep-idle)
         if: ${{ inputs.enable_gimankmax }}
-        working-directory: ${{ github.workspace }}/android-kernel/common
+        working-directory: ${{ github.workspace }}/ksrc
         run: |
           cat > drivers/cpufreq/cpufreq_gimankmax.c << 'EOF'
           // SPDX-License-Identifier: GPL-2.0-only
@@ -424,13 +359,14 @@ jobs:
             echo 'obj-$(CONFIG_CPU_FREQ_GOV_GIMANKMAX) += cpufreq_gimankmax.o' >> drivers/cpufreq/Makefile
           fi
 
-      - name: Atur defconfig (resep Zoya + KSUN/SUSFS + gimankmax + BBR3/CAKE + I/O none + ZRAM)
-        working-directory: ${{ github.workspace }}/android-kernel/common
+      - name: Atur defconfig (sigmaxultrapro + KSUN/SUSFS + gimankmax + BBR3/CAKE + I/O none/bfq)
+        working-directory: ${{ github.workspace }}/ksrc
         env:
           LOCALVER: ${{ inputs.local_version }}
-          ENABLE_BBR3_CAKE: ${{ inputs.enable_bbr3_cake }}
-          ENABLE_DS: ${{ inputs.enable_droidspaces }}
+          KEEP_UNAME_OVERRIDE: ${{ inputs.keep_uname_override }}
           ENABLE_GM: ${{ inputs.enable_gimankmax }}
+          ENABLE_DS: ${{ inputs.enable_droidspaces }}
+          ENABLE_BBR3_CAKE: ${{ inputs.enable_bbr3_cake }}
           ENABLE_NTSYNC: ${{ inputs.enable_ntsync }}
         run: |
           DEFCONFIG="arch/arm64/configs/gki_defconfig"
@@ -450,17 +386,42 @@ jobs:
           disable_cfg() {
             local key="$1"
             sed -i "/^${key}=/d" "$DEFCONFIG"
-            if grep -q "^# ${key} is not set" "$DEFCONFIG"; then
-              true
-            else
+            if ! grep -q "^# ${key} is not set" "$DEFCONFIG"; then
               echo "# ${key} is not set" >> "$DEFCONFIG"
             fi
           }
 
-          # Branding & Zoya vermagic hygiene
+          # Branding & vermagic hygiene
           set_cfg CONFIG_LOCALVERSION "\"${LOCALVER}\""
           disable_cfg CONFIG_LOCALVERSION_AUTO
           disable_cfg CONFIG_MODULE_SCMVERSION
+
+          # Matikan SEMUA driver kustom Yamada (pakai fitur sigmaxultrapro saja)
+          disable_cfg CONFIG_OCHINAI_INAHO
+          disable_cfg CONFIG_SPARXIE_SWAP_TUNER
+          disable_cfg CONFIG_RACO_RC_OVERRIDE
+          disable_cfg CONFIG_PAVOLIA_REINE_RESETPROP
+          disable_cfg CONFIG_SANDEVISTAN_BOOT
+          disable_cfg CONFIG_YAMADA_TOUCH_BOOST
+          disable_cfg CONFIG_YAMADA_TENEBRION
+          disable_cfg CONFIG_SCHEDUTIL_ENFORCER
+          disable_cfg CONFIG_YAMADA_DEV_IDENTIFICATION
+          disable_cfg CONFIG_AYUNDA_RISU_SAFEPROP
+          disable_cfg CONFIG_AIRANI_IOFIFTEEN_CPUSET
+          disable_cfg CONFIG_ANYA_MELFISSA_THERMAL
+          disable_cfg CONFIG_MOONA_HOSHINOVA_ZRAM
+          disable_cfg CONFIG_KANAGAWA_PERMISSIVE
+          disable_cfg CONFIG_KUREIJI_OLLIE_AFFINITY
+          disable_cfg CONFIG_KANA_KSU_CORE
+
+          # UNAME_OVERRIDE (GMS / Play Store / Alfamart)
+          if [ "$KEEP_UNAME_OVERRIDE" = "true" ]; then
+            set_cfg CONFIG_UNAME_OVERRIDE y
+            set_cfg CONFIG_UNAME_OVERRIDE_TARGET "\"com.google.android.gms,com.alfamart.alfagift,com.android.vending\""
+            set_cfg CONFIG_UNAME_OVERRIDE_STRING "\"5.10.198-android12-9-00019-g6efebf1322d6-ab11471183\""
+          else
+            disable_cfg CONFIG_UNAME_OVERRIDE
+          fi
 
           # KernelSU-Next + SUSFS
           set_cfg CONFIG_KSU y
@@ -475,28 +436,27 @@ jobs:
           set_cfg CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG y
           set_cfg CONFIG_KSU_SUSFS_OPEN_REDIRECT y
 
+          # Custom governor sigmaxultrapro
           if [ "$ENABLE_GM" = "true" ]; then
             set_cfg CONFIG_CPU_FREQ_GOV_GIMANKMAX y
           fi
 
-          # ThinLTO eksplisit (selain LTO=thin pada build/build.sh)
+          # ThinLTO eksplisit + 300 Hz timer
           disable_cfg CONFIG_LTO_CLANG_FULL
           set_cfg CONFIG_LTO_CLANG_THIN y
-
-          # Timer & scheduler (samakan dengan Zoya/SuiKernel: 300 Hz)
           set_cfg CONFIG_PREEMPT y
           disable_cfg CONFIG_HZ_250
           set_cfg CONFIG_HZ_300 y
           set_cfg CONFIG_UCLAMP_TASK y
 
-          # I/O scheduler: none (default) dan bfq saja (ADIOS, mq-deadline, kyber dimatikan)
+          # I/O scheduler: none (default) dan bfq saja
           disable_cfg CONFIG_MQ_IOSCHED_ADIOS
           disable_cfg CONFIG_MQ_IOSCHED_DEADLINE
           disable_cfg CONFIG_MQ_IOSCHED_DEADLINE_CGROUP
           disable_cfg CONFIG_MQ_IOSCHED_KYBER
           set_cfg CONFIG_IOSCHED_BFQ y
 
-          # ZRAM tweak (LZ4 default cepat & ringan CPU + dukungan ZSTD)
+          # ZRAM (LZ4 default + dukungan ZSTD)
           set_cfg CONFIG_ZRAM y
           set_cfg CONFIG_CRYPTO_LZ4 y
           set_cfg CONFIG_CRYPTO_ZSTD y
@@ -507,12 +467,10 @@ jobs:
             set_cfg CONFIG_TCP_CONG_ADVANCED y
             disable_cfg CONFIG_TCP_CONG_BBR
             disable_cfg CONFIG_DEFAULT_BBR
-            if [ "${BBR3_APPLIED:-false}" = "true" ]; then
-              set_cfg CONFIG_TCP_CONG_BBR3 y
-              set_cfg CONFIG_DEFAULT_BBR3 y
-              disable_cfg CONFIG_DEFAULT_CUBIC
-              set_cfg CONFIG_DEFAULT_TCP_CONG "\"bbr3\""
-            fi
+            set_cfg CONFIG_TCP_CONG_BBR3 y
+            set_cfg CONFIG_DEFAULT_BBR3 y
+            disable_cfg CONFIG_DEFAULT_CUBIC
+            set_cfg CONFIG_DEFAULT_TCP_CONG "\"bbr3\""
 
             set_cfg CONFIG_NET_SCH_CAKE y
             set_cfg CONFIG_NET_SCH_DEFAULT y
@@ -525,12 +483,14 @@ jobs:
             set_cfg CONFIG_DEFAULT_NET_SCH "\"cake\""
           fi
 
-          # NTSYNC (hanya diaktifkan jika patch backport 5.10 terpasang)
-          if [ "$ENABLE_NTSYNC" = "true" ] && [ "${NTSYNC_APPLIED:-false}" = "true" ]; then
+          # NTSYNC
+          if [ "$ENABLE_NTSYNC" = "true" ]; then
             set_cfg CONFIG_NTSYNC y
+          else
+            disable_cfg CONFIG_NTSYNC
           fi
 
-          # DroidSpaces GKI kABI-safe options (jangan aktifkan CFS_BANDWIDTH / CGROUP_PIDS)
+          # DroidSpaces kABI-safe
           if [ "$ENABLE_DS" = "true" ]; then
             set_cfg CONFIG_SYSVIPC y
             set_cfg CONFIG_POSIX_MQUEUE y
@@ -542,44 +502,35 @@ jobs:
             set_cfg CONFIG_IP6_NF_NAT y
           fi
 
-          # Nonaktifkan check_defconfig & MODULES_ORDER check agar tidak berhenti di validasi bawaan Google
-          sed -i 's/check_defconfig/true/g' build.config.gki* || true
-          sed -i '/^MODULES_ORDER=/d' build.config.gki* || true
-
-          # Hilangkan embel-embel -dirty & scmversion (resep Zoya)
+          if [ -f "./common/build.config.gki" ]; then
+            sed -i 's/check_defconfig//' ./common/build.config.gki || true
+          fi
           sed -i 's/-dirty//g' scripts/setlocalversion || true
           touch .scmversion
 
       - name: Compile kernel (ThinLTO + KBUILD_MODPOST_WARN=1)
-        working-directory: ${{ github.workspace }}/android-kernel
+        working-directory: ${{ github.workspace }}/ksrc
         env:
           CCACHE_DIR: ~/.ccache
           CCACHE_MAXSIZE: 8G
           KBUILD_MODPOST_WARN: "1"
-          KCFLAGS: "-Wno-error=unused-variable -Wno-error=unused-function"
         run: |
           ccache -z || true
-          LTO=thin \
-          CC="ccache clang" \
-          TRIM_NONLISTED_KMI=0 \
-          KMI_SYMBOL_LIST_STRICT_MODE=0 \
-          KBUILD_MODPOST_WARN=1 \
-          BUILD_CONFIG=common/build.config.gki.aarch64 \
-          SKIP_MRPROPER=0 \
-          build/build.sh
+          BUILD_FLAGS="-j$(nproc --all) ARCH=arm64 LLVM=1 LLVM_IAS=1 O=out CROSS_COMPILE=${CROSS_COMPILE_PREFIX} CC=clang KBUILD_MODPOST_WARN=1"
+          make $BUILD_FLAGS gki_defconfig
+          make $BUILD_FLAGS Image modules
           ccache -s || true
 
-      - name: Verifikasi KMI ABI (seperti ZoyaKernel)
-        working-directory: ${{ github.workspace }}/android-kernel
+      - name: Verifikasi KMI ABI
+        working-directory: ${{ github.workspace }}/ksrc
         run: |
-          KMI_ABI="common/android/abi_gki_aarch64.xml"
-          MOD_SYMVERS=$(find out -name "Module.symvers" | head -n 1 || true)
-          KMI_TEST=$(find . -name "KMI_function_symbols_test.py" | head -n 1 || true)
-          if [ -n "$KMI_TEST" ] && [ -f "$KMI_ABI" ] && [ -n "$MOD_SYMVERS" ]; then
-            echo "Menjalankan KMI check: $KMI_TEST $KMI_ABI $MOD_SYMVERS"
+          KMI_ABI="android/abi_gki_aarch64.xml"
+          MOD_SYMVERS="out/Module.symvers"
+          KMI_TEST=$(find .. -maxdepth 3 -name "KMI_function_symbols_test.py" | head -n 1 || true)
+          if [ -n "$KMI_TEST" ] && [ -f "$KMI_ABI" ] && [ -f "$MOD_SYMVERS" ]; then
             python3 "$KMI_TEST" "$KMI_ABI" "$MOD_SYMVERS" || echo "::warning::KMI check menemukan perbedaan simbol ABI (lihat log di atas)."
           else
-            echo "Info: File KMI check/Module.symvers tidak ditemukan, melewati langkah ini."
+            echo "Info: KMI_function_symbols_test.py tidak ditemukan di workspace, skip."
           fi
 
       - name: Kemas ke AnyKernel3 ZIP
@@ -587,13 +538,14 @@ jobs:
         env:
           ENABLE_DS: ${{ inputs.enable_droidspaces }}
           ENABLE_GM: ${{ inputs.enable_gimankmax }}
+          KEEP_UO: ${{ inputs.keep_uname_override }}
         run: |
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
           rm -rf AnyKernel3/.git AnyKernel3/README.md AnyKernel3/LICENSE
 
-          IMAGE_PATH=$(find android-kernel/out -name "Image" | head -n 1)
-          if [ -z "$IMAGE_PATH" ]; then
-            echo "File Image tidak ditemukan!"
+          IMAGE_PATH="ksrc/out/arch/arm64/boot/Image"
+          if [ ! -f "$IMAGE_PATH" ]; then
+            echo "File Image tidak ditemukan di $IMAGE_PATH!"
             exit 1
           fi
           cp "$IMAGE_PATH" AnyKernel3/Image
@@ -604,6 +556,9 @@ jobs:
           fi
           if [ "$ENABLE_DS" = "true" ]; then
             FEATURES="${FEATURES} + DS"
+          fi
+          if [ "$KEEP_UO" = "true" ]; then
+            FEATURES="${FEATURES} + UO"
           fi
 
           sed -i "s/kernel.string=.*/kernel.string=sigmaxultrapro GKI 5.10 (${FEATURES}) by @irfaansigma/" AnyKernel3/anykernel.sh
@@ -618,11 +573,7 @@ jobs:
 
           CLEAN_VER="${KERNEL_VER:-5.10}"
           CLEAN_NAME="${{ inputs.local_version }}"
-          ZIP_NAME="AnyKernel3-${CLEAN_VER}${CLEAN_NAME}-KSUN-SUSFS.zip"
-          if [ "$ENABLE_DS" = "true" ]; then
-            ZIP_NAME="AnyKernel3-${CLEAN_VER}${CLEAN_NAME}-KSUN-SUSFS-DS.zip"
-          fi
-
+          ZIP_NAME="AnyKernel3-${CLEAN_VER}${CLEAN_NAME}.zip"
           cd AnyKernel3
           zip -r9 "../${ZIP_NAME}" ./*
           cd ..
